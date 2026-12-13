@@ -1,9 +1,19 @@
-﻿# 本机改动说明（相对上游 Gemini-Bridge 0.1.9）
+# 完整包说明（上游 0.1.9 + 本机全部改动）
 
-这份仓库是 **上游 `Gemini-Bridge-0.1.9` + 本机全部改动** 的快照。
+这个包就是**当前这台机器上跑的完整 bridge**，不是补丁，解压就能用：
 
-上游源码来自 `gemini-bridge/src.zip`，包内文件与之逐字节一致；
-下表列出的文件是本机实际运行目录（`%LOCALAPPDATA%\GeminiBridge\install\venv\Lib\site-packages\gemini_bridge`）里的版本。
+```
+backend/         Python 服务端（含本机改过的 7 个文件 + 新增 gb_vision.py）
+extension/       浏览器扩展源码
+plugins/         godot / web 插件
+skills/          gemini-bridge-local-code
+scripts/         安装脚本 + 三个开机自启脚本（已改成环境变量版）
+vision/          OCR 与图像预处理脚本（不含 3.2 GB 模型）
+python_extras/   包外的 gb_review.py / gb_cache.py
+docs/            PROTOCOL.md
+```
+
+上游源码逐字节来自 `Gemini-Bridge-0.1.9/src.zip`，下面只列**本机改过的那 7 个文件**。
 
 ## 一、backed 内的改动（已覆盖上游同名文件）
 
@@ -24,7 +34,9 @@
 | `vision/ocr.ps1` | Windows.Media.Ocr 调用脚本（PowerShell，经 `GB_VISION_IMAGE` 传图） |
 | `vision/enhance.py` | 图像预处理（缩放、白底合成、去透明通道） |
 | `vision/check.py` | 视觉链路自检 |
-| `scripts/funnel-startup.ps1` | **开机自启**：拉 Tailscale Funnel + 起 gemini-bridge serve，每步写日志 |
+| `scripts/funnel-startup.ps1` | **开机自启（主用）**：拉 Tailscale Funnel + 起 gemini-bridge serve，每步写日志 |
+| `scripts/autostart-tunnel.ps1` | 开机自启的早期版本，逻辑同上、无逐步骤日志，留作参考 |
+| `scripts/native-host.cmd` | 浏览器 Native Messaging 宿主，安装脚本会按当前用户重写 |
 | `python_extras/gb_review.py` | 复核提示词拼装（未装进包，独立文件） |
 | `python_extras/gb_cache.py` | 视觉结果缓存（未装进包，独立文件） |
 
