@@ -1,0 +1,43 @@
+# 运行状态与密钥文件（全部不应进仓库）
+
+# 连接信息泄露最严重的一类
+runtime.json
+secret_url.json
+
+# 数据库
+*.sqlite3
+*.sqlite3.bak-*
+*.sqlite
+*.db
+
+# 本机路径 / 扩展 ID
+chromium-host.json
+firefox-host.json
+projects.json
+*.lock
+
+# 日志
+logs/
+*.log
+
+# 历史备份
+backup-*/
+patches-*/
+backup-*.ps1
+*.bak-*
+
+# 大文件：模型与引擎
+vision/*.gguf
+vision/engine/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 系统
+.DS_Store
+Thumbs.db
+desktop.ini
