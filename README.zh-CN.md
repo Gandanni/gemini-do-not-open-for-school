@@ -1,4 +1,4 @@
-# Gemini Bridge
+﻿# Gemini Bridge
 
 [English](README.md) | **简体中文**
 
@@ -6,7 +6,7 @@
 
 ## 复制给本机 Agent 安装
 
-> 请帮我安装 https://github.com/Sword-New-New/Gemini-Bridge 的最新正式版。先看 Releases，确认我的操作系统和日常浏览器，再按对应版本的说明安装扩展和本机助手。让我选择一个测试目录，带我完成 Gemini 配对。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
+> 请帮我安装 https://github.com/Gandanni/gemini-do-not-open-for-school 的最新发布（本仓库的 Release 带两个 zip：`gemini-bridge-local.zip` 是本机服务+浏览器扩展，`gemini-bridge-0.1.9-local-code.zip` 同源码树再加本机 extras）。先看 Releases，确认我的操作系统和日常浏览器，再按对应版本的说明安装扩展和本机助手。让我选择一个测试目录，带我完成 Gemini 配对。把测试项目的读取设为允许、写入设为每次询问。最后用一个新文件验证：批准前文件不存在，点「允许一次」后才能读回预期内容。登录和授权确认由我自己完成。
 
 支持 **Linux 和 Windows**。网页预览可选安装，Godot 试玩与录制在 Linux 上验证。网页截图可保存并返回诊断信息；实测中 Gemini 网页有时无法识别 MCP 返回的图片内容，此时可以把保存的图片直接附到对话。
 
@@ -55,10 +55,10 @@
 
 ### 0. 获取本机助手
 
-需要 Python 3.11 或更新版本。在 [Releases](https://github.com/Sword-New-New/Gemini-Bridge/releases) 下载同一版本的源码包和浏览器附件，解压源码包后进入含有 `scripts` 的目录。参与开发也可克隆仓库：
+需要 Python 3.11 或更新版本。在 [Releases](https://github.com/Gandanni/gemini-do-not-open-for-school/releases) 下载 `gemini-bridge-local.zip`，解压后进入含有 `scripts` 的目录。`gemini-bridge-0.1.9-local-code.zip` 是同源码树再加本机 `python_extras/`。参与开发也可克隆仓库：
 
 ```bash
-git clone https://github.com/Sword-New-New/Gemini-Bridge.git
+git clone https://github.com/Gandanni/gemini-do-not-open-for-school.git
 cd Gemini-Bridge
 ```
 
