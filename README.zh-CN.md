@@ -1,4 +1,4 @@
-# Gemini Bridge
+﻿# Gemini Bridge
 
 [English](README.md) | **简体中文**
 
@@ -122,7 +122,7 @@ Windows 登记项目时可用 `gemini-bridge add "D:\我的项目"`。临时隧�
 将终端打印的 `/mcp` HTTPS 地址填入 Gemini 网页端的 MCP 连接配置，首次配对时按提示在终端执行一次 `gemini-bridge approve <配对码>` 完成本机确认；刷新 Gemini 页面后浮岛控制条自动亮绿灯即可使用。
 
 > 如你有自己的 HTTPS 反向代理或仅需纯回环监听，可改用 `gemini-bridge serve --origin https://your-domain.example`；如需固定公网域名，可在 `tunnel` / `app` 传入 `--tunnel-token <TOKEN> --origin https://your-domain.example`。
-> **Tailscale Funnel（固定域名、不装 cloudflared）**：`winget install --id Tailscale.Tailscale -e` → 托盘登录 → 打开 https://login.tailscale.com/admin/acls/file 加 `"nodeAttrs": [{"target": ["autogroup:member"], "attr": ["funnel"]}]` → `tailscale funnel --bg <端口>`，并让 `gemini-bridge serve --origin https://<机器名>.<tailnet>.ts.net --auth secret-url` 与 Funnel 端口一致。MCP 地址 = 该 origin + `runtime.json` 里的 `mcpPath`。`scripts/funnel-startup.ps1` 在登录时自动跑完整条链（环境变量 `TS_EXE` `GB_EXE` `GB_STATE_DIR` `TS_ORIGIN` `GB_PORT`，日志 `%LOCALAPPDATA%\GeminiBridge\logs\funnel_startup.log`）。Funnel 证书链不公开，探测请用 `curl.exe --ssl-no-revoke --noproxy *`，不要用 Python/urllib。
+> **Tailscale Funnel（固定域名、不装 cloudflared）**：`winget install --id Tailscale.Tailscale -e` → 托盘登录 → 在 ACL 文件（https://login.tailscale.com/admin/acls/file）加 `"nodeAttrs": [{"target": ["autogroup:member"], "attr": ["funnel"]}]` → `tailscale funnel --bg <端口>` → 让 `gemini-bridge serve --origin https://<机器名>.<tailnet>.ts.net --auth secret-url` 与 Funnel 端口一致 → MCP 地址 = 该 origin + `mcpPath` → 登录自启脚本 scripts/funnel-startup.ps1 → 探测用 curl.exe --ssl-no-revoke --noproxy *（Funnel 证书链不公开，Python/urllib 会 EOF）
 > 使用官方桌面客户端时，可直接运行 `gemini-bridge app`（或双击桌面快捷方式）打开独立审批伴侣（目前主要面向 Windows，Linux 仍推荐浏览器扩展），在界面内静默启停 `tunnel` / `serve`、按需勾选「兼容客户端授权（私密网址，免浏览器跳转）」并一键复制 MCP 网址完成绑定。请注意不要将本机状态目录同步到网盘，Named Tunnel 令牌建议优先通过 `GEMINI_BRIDGE_TUNNEL_TOKEN` 环境变量传入；更多命令行与回归测试说明详见 [backend/README.md](backend/README.md)。
 
 ### 4. 在新对话中一键激活与验证
