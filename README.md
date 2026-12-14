@@ -8,7 +8,7 @@ Zero port-forwarding and zero VPS required: works out of the box with a free **C
 
 ## Paste to Your Local Agent to Install
 
-> Please install the latest release of https://github.com/Gandanni/gemini-do-not-open-for-school. The release ships two zips: `gemini-bridge-local.zip` (service + browser extension) and `gemini-bridge-0.1.9-local-code.zip` (same tree plus local extras). Check Releases first, confirm my OS and daily browser, and follow the matching instructions to install both the browser extension and local service. Let me pick a test folder and guide me through pairing with Gemini. Set read permissions to allow and write permissions to ask for the test project. Finally, verify with a new file: confirm it does not exist before approval, and can be read back with the expected content only after I click "Allow once". I will handle login and authorization confirmations myself.
+> Please install the latest release of https://github.com/Gandanni/gemini-do-not-open-for-school. Download `gemini-bridge-local.zip` from Releases and extract it: it is the complete local version (service + browser extension + local extras). Check the release page, confirm my OS and daily browser, and follow the matching instructions to install both the browser extension and local service. Let me pick a test folder and guide me through pairing with Gemini. Set read permissions to allow and write permissions to ask for the test project. Finally, verify with a new file: confirm it does not exist before approval, and can be read back with the expected content only after I click "Allow once". I will handle login and authorization confirmations myself.
 
 Supports **Linux and Windows**. Optional headless web preview is available on both platforms, and Godot playtesting/recording is verified on Linux. Web screenshots are saved locally alongside console/network diagnostics; if Gemini Web occasionally fails to read an MCP image block directly, attach the saved screenshot file to the chat.
 
@@ -57,7 +57,7 @@ Supports **Linux and Windows**. Optional headless web preview is available on bo
 
 ### 0. Get the Local Service
 
-Requires **Python 3.11+**. Download `gemini-bridge-local.zip` from [Releases](https://github.com/Gandanni/gemini-do-not-open-for-school/releases) and extract it, then enter the directory containing `scripts/`. `gemini-bridge-0.1.9-local-code.zip` is the same tree plus the local `python_extras/`. For development, clone the repo:
+Requires **Python 3.11+**. Download `gemini-bridge-local.zip` from [Releases](https://github.com/Gandanni/gemini-do-not-open-for-school/releases) and extract it, then enter the directory containing `scripts/`. For development, clone the repo:
 
 ```bash
 git clone https://github.com/Gandanni/gemini-do-not-open-for-school.git
