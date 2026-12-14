@@ -122,7 +122,7 @@ Windows 登记项目时可用 `gemini-bridge add "D:\我的项目"`。临时隧�
 将终端打印的 `/mcp` HTTPS 地址填入 Gemini 网页端的 MCP 连接配置，首次配对时按提示在终端执行一次 `gemini-bridge approve <配对码>` 完成本机确认；刷新 Gemini 页面后浮岛控制条自动亮绿灯即可使用。
 
 > 如你有自己的 HTTPS 反向代理或仅需纯回环监听，可改用 `gemini-bridge serve --origin https://your-domain.example`；如需固定公网域名，可在 `tunnel` / `app` 传入 `--tunnel-token <TOKEN> --origin https://your-domain.example`。
-> **Tailscale Funnel（固定域名、不装 cloudflared）**：`winget install --id Tailscale.Tailscale -e` → 托盘登录 → 在 ACL 文件（https://login.tailscale.com/admin/acls/file）加 `"nodeAttrs": [{"target": ["autogroup:member"], "attr": ["funnel"]}]` → `tailscale funnel --bg <端口>` → 让 `gemini-bridge serve --origin https://<机器名>.<tailnet>.ts.net --auth secret-url` 与 Funnel 端口一致 → MCP 地址 = 该 origin + `mcpPath` → 登录自启脚本 scripts/funnel-startup.ps1 → 探测用 curl.exe --ssl-no-revoke --noproxy *（Funnel 证书链不公开，Python/urllib 会 EOF）
+> **Tailscale Funnel（固定域名、不装 cloudflared）**：完整步骤见下方「5. Tailscale Funnel：安装、挂载与自启动」；装好后域名固定，MCP 地址 = 该 origin + `runtime.json` 里的 `mcpPath`。
 > 使用官方桌面客户端时，可直接运行 `gemini-bridge app`（或双击桌面快捷方式）打开独立审批伴侣（目前主要面向 Windows，Linux 仍推荐浏览器扩展），在界面内静默启停 `tunnel` / `serve`、按需勾选「兼容客户端授权（私密网址，免浏览器跳转）」并一键复制 MCP 网址完成绑定。请注意不要将本机状态目录同步到网盘，Named Tunnel 令牌建议优先通过 `GEMINI_BRIDGE_TUNNEL_TOKEN` 环境变量传入；更多命令行与回归测试说明详见 [backend/README.md](backend/README.md)。
 
 ### 4. 在新对话中一键激活与验证
@@ -133,6 +133,67 @@ Gemini 网页端为了节省上下文，新开对话时默认不会自动挂载�
 2. **发一句验证指令**：例如「查一下当前默认本机项目目录的状态」，确认能正常读取文件，再试一次写文件确认审批卡片正常弹出。
 
 > **工具说明与可选规范**：MCP 服务端已内置中英文工具说明，会话挂载工具后会引导模型优先操作本机项目目录并按顺序使用只读探查、补丁编辑与审批查询；如果你还希望固定模型的代码协作习惯，可按需参考可选规范模板 [skills/gemini-bridge-local-code/SKILL.md](skills/gemini-bridge-local-code/SKILL.md)（用于规范调用顺序，不替代新会话的激活挂载）。
+
+### 5. Tailscale Funnel：安装、挂载与自启动
+
+不想装 cloudflared、也不想要每次重启就变的临时域名，就用 **Tailscale Funnel**：域名固定为 `https://<机器名>.<tailnet>.ts.net`，重启不变，不用重新配对。
+
+1. **装并登录**
+
+   ```powershell
+   winget install --id Tailscale.Tailscale -e --accept-package-agreements --accept-source-agreements
+   ```
+
+   在托盘登录自己的 Tailscale 账号；`tailscale status` 能看到本机 100.x 地址即为连上。
+
+2. **打开 Funnel**：浏览器打开 https://login.tailscale.com/admin/acls/file ，若 ACL 里没有 `nodeAttrs`，就在大括号内补一条后 Save：
+
+   ```json
+   "nodeAttrs": [
+     { "target": ["autogroup:member"], "attr": ["funnel"] }
+   ]
+   ```
+
+   只放开自己那台机器就把 `target` 写成主机名，如 `"liuyi"`。
+
+3. **把 Funnel 挂到本机端口**（与 `runtime.json` 的 `port` 一致）：
+
+   ```powershell
+   & "C:\Program Files\Tailscale\tailscale.exe" funnel --bg 47645
+   & "C:\Program Files\Tailscale\tailscale.exe" funnel status
+   ```
+
+   关掉用 `tailscale funnel --https=443 off`；换端口重跑 `funnel --bg <新端口>`。
+
+4. **起服务时用固定域名**：
+
+   ```powershell
+   & "$env:LOCALAPPDATA\GeminiBridge\install\bin\gemini-bridge.exe" serve --origin https://<机器名>.<tailnet>.ts.net --auth secret-url
+   ```
+
+   `--origin` 必须和 Funnel 域名一字不差。MCP 地址 = 该 origin + `runtime.json` 里的 `mcpPath`，贴进 Gemini → 关联应用 → 自定义。
+
+5. **登录自启**（本机即如此跑）：`scripts/funnel-startup.ps1` 一次做「连 Tailscale → funnel --bg → serve → 公网自检」，管理员 PowerShell 注册一次计划任务：
+
+   ```powershell
+   $action  = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$env:LOCALAPPDATA\GeminiBridge\funnel-startup.ps1`""
+   $trigger = New-ScheduledTaskTrigger -AtLogOn
+   Register-ScheduledTask -TaskName "GeminiBridge Funnel Startup" -Action $action -Trigger $trigger -Force
+   ```
+
+   脚本读环境变量 `TS_EXE` `GB_EXE` `GB_STATE_DIR` `TS_ORIGIN`（必填）`GB_PORT`（缺省 18080），日志在 `%LOCALAPPDATA%\GeminiBridge\logs\funnel_startup.log`。
+
+6. **排查**
+
+   | 现象 | 原因 | 处理 |
+   | --- | --- | --- |
+   | `funnel` 报 `Funnel is not enabled on your tailnet` | tailnet 没开 funnel 属性 | 回到第 2 步补 `nodeAttrs` |
+   | `funnel status` 空 | 没挂载或 Tailscale 未连接 | 先 `tailscale status`，再重跑 `funnel --bg <端口>` |
+   | 公网 404 | Funnel 端口 ≠ 服务端口 | 两处端口对齐（`funnel --bg` 与 `serve --port`） |
+   | Python/urllib 报 `UNEXPECTED_EOF` | Funnel 证书链不公开 | 不是链路故障，用 `curl.exe --ssl-no-revoke` 探测 |
+   | 开 Clash/代理时自检失败 | 代理接管了 DNS 或 TLS | 探测加 `--noproxy *`；脚本已做直连→代理兜底 |
+
+---
 
 ---
 
