@@ -23,6 +23,7 @@ from .permission_scope import Scope
 import hashlib
 import re
 import sqlite3
+from contextlib import closing
 from .agent_cli_adapters import reply_session
 
 # Recognize only a single, literal MATLAB run('file.m') invocation, with
@@ -50,7 +51,7 @@ class Checkpoints:
     def save(self,job):
         result=job.result(1)
         try:
-            with sqlite3.connect(self.path,timeout=.2) as db:
+            with closing(sqlite3.connect(self.path,timeout=.2)) as db, db:
                 db.execute("CREATE TABLE IF NOT EXISTS jobs(k TEXT PRIMARY KEY,project TEXT,state TEXT,code INTEGER,elapsed REAL,ts REAL)")
                 db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,?,?)",
                     (self.key(job.cid,job.id),job.project,result.state,result.exit_code,result.elapsed_seconds,time.time()))
@@ -62,7 +63,7 @@ class Checkpoints:
     def load(self,jid,cid):
         if not re.fullmatch('[a-f0-9]{32}',jid) or not self.path.exists():return None
         try:
-            with sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=.2) as db:
+            with closing(sqlite3.connect(self.path.as_uri()+'?mode=ro',uri=True,timeout=.2)) as db, db:
                 row=db.execute("SELECT project,state,code,elapsed FROM jobs WHERE k=? AND ts>=?",
                     (self.key(cid,jid),time.time()-86400)).fetchone()
         except (OSError,sqlite3.Error):

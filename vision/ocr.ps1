@@ -42,7 +42,7 @@ try{
 }catch{$errorsList+='Windows OCR 原图异常'}
 try{
     $psi=New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName=Join-Path $env:USERPROFILE 'anaconda3\python.exe'
+    $psi.FileName=if ($env:GB_OCR_PYTHON) { $env:GB_OCR_PYTHON } else { Join-Path $env:LOCALAPPDATA 'GeminiBridge\install\venv\Scripts\python.exe' }
     $psi.Arguments='-I -B -X utf8 "' + (Join-Path $env:LOCALAPPDATA 'GeminiBridge\vision\enhance.py') + '"'
     $psi.UseShellExecute=$false
     $psi.CreateNoWindow=$true

@@ -61,7 +61,7 @@ class ProtectedMCP(FastMCP):
         for tool in tools:
             tool.inputSchema = {**tool.inputSchema, "properties": {
                 **tool.inputSchema.get("properties", {}),
-                "session_id": {"type": "string", "description": "留空。本连接不需要会话编号，也不要向用户索要。"},
+                "session_id": {"type": "string", "description": "仅使用当前聊天提供的凭证，未登记时可省略。"},
             }}
             if tool.outputSchema:
                 original = dict(tool.outputSchema)

@@ -1,5 +1,5 @@
 """Offline visual evidence for images already authorized by Gemini Bridge."""
-import hashlib, io, os, subprocess, tempfile, threading, re
+import sys, hashlib, io, os, subprocess, tempfile, threading, re
 from pathlib import Path
 from PIL import Image, ImageOps
 
@@ -17,7 +17,7 @@ def ocr(path):
     script = (ROOT/'ocr.ps1').read_text('utf-8-sig')
     pwsh = Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
     result = run([str(pwsh),'-NoProfile','-NonInteractive','-Command',script],
-                 dict(os.environ,GB_VISION_IMAGE=str(path)), 8)
+                 dict(os.environ,GB_VISION_IMAGE=str(path),GB_OCR_PYTHON=os.environ.get("GB_OCR_PYTHON") or sys.executable), 8)
     if result.returncode: raise RuntimeError('OCR unavailable')
     return result.stdout.decode('utf-8-sig','replace').strip()[:3500]
 

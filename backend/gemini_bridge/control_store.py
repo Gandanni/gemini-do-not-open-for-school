@@ -149,11 +149,11 @@ class Store(NoteRouting):
         return {"path": row["chat_path"], "token": row["token"], "mode": row["mode"], "revision": row["revision"]}
 
     def check_chat_ticket(self, cid, token):
-        # 远程 secret-url 路线没有浏览器扩展注入 session_id：未提供凭证时一律放行，
-        # 不再因为 chat_sessions 里有历史记录就要求「填入凭证」。
-        if token is None:
-            return None
         with self.tx() as db:
+            if token is None and not db.execute(
+                "SELECT 1 FROM chat_sessions WHERE cid=? LIMIT 1", (cid,)
+            ).fetchone():
+                return None
             if session := self.get_chat_session(db, cid, token):
                 return session
             if isinstance(token, str) and token:
@@ -175,8 +175,7 @@ class Store(NoteRouting):
                         "mode": row["mode"],
                         "revision": row["revision"],
                     }
-        # 提供了凭证但查不到：同样放行，退回项目级权限。
-        return None
+        raise PermissionError(self._text("session.ticket_required"))
 
     def set_chat_mode(self, instance, cid, path, mode):
         if not isinstance(cid, str) or not isinstance(path, str) or mode not in SESSION_MODES:

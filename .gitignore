@@ -30,6 +30,11 @@ backup-*.ps1
 vision/*.gguf
 vision/engine/
 
+dist/
+build/
+*.egg-info/
+网页报告/
+
 # Python
 __pycache__/
 *.pyc

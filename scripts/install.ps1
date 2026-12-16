@@ -1,5 +1,5 @@
-[CmdletBinding()]
-param([string[]]$ChromeId = @(), [switch]$Web, [switch]$Desktop, [switch]$Shortcut, [string]$PythonExe = '')
+﻿[CmdletBinding()]
+param([string[]]$ChromeId = @(), [switch]$Web, [switch]$Desktop, [switch]$Shortcut, [string]$PythonExe = '', [string]$Workspace = '')
 $ErrorActionPreference = 'Stop'
 function Run([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
@@ -8,6 +8,8 @@ function Run([string]$Program, [string[]]$Arguments) {
 function Select-PythonCommand([string]$Preferred) {
     if ($Preferred) { return @{ Exe = $Preferred; Args = @() } }
     if (Get-Command py -ErrorAction SilentlyContinue) {
+        $py3 = & py -3 -c "import sys;print(sys.executable if sys.version_info >= (3,11) else '')" 2>$null
+        if ($py3 -and (Test-Path -LiteralPath $py3)) { return @{ Exe = $py3; Args = @() } }
         # 校验 py --list-paths 中解释器路径真实存在，跳过已卸载残留条目
         $lines = & py --list-paths 2>$null
         foreach ($line in $lines) {
@@ -31,10 +33,11 @@ if (!(Test-Path $python)) {
     $pySpec = Select-PythonCommand $PythonExe
     Run $pySpec.Exe ($pySpec.Args + @('-m', 'venv', $venv))
 }
-$backendSpec = if ($Desktop) { (Join-Path $repo 'backend') + '[desktop]' } else { Join-Path $repo 'backend' }
+$backendSpec = if ($Desktop) { (Join-Path $repo 'backend') + '[desktop,local]' } else { (Join-Path $repo 'backend') + '[local]' }
 $packages = @($backendSpec)
 if ($Web) { $packages += Join-Path $repo 'plugins\web' }
 Run $python (@('-m','pip','install') + $packages)
+& (Join-Path $PSScriptRoot 'install-local.ps1') -Workspace $Workspace
 if ($Desktop) {
     # 将独立桌面伴侣所需的只读前端静态资源与内置 Skill 同步进安装后的包目录
     $pkgRoot = (& $python -c "import gemini_bridge, pathlib; print(pathlib.Path(gemini_bridge.__file__).parent)").Trim()
@@ -61,7 +64,10 @@ foreach ($id in ($ChromeId -split ',' | Where-Object { $_ })) { $arguments += @(
 Run $bridge $arguments
 $cliDir = Join-Path $install 'bin'
 New-Item -ItemType Directory -Force $cliDir | Out-Null
-Copy-Item $bridge (Join-Path $cliDir 'gemini-bridge.exe') -Force
+$launcher = Join-Path $cliDir 'gemini-bridge.exe'
+if (!(Test-Path $launcher) -or (Get-FileHash $launcher).Hash -ne (Get-FileHash $bridge).Hash) {
+    Copy-Item $bridge $launcher -Force
+}
 $userPath = [Environment]::GetEnvironmentVariable('Path','User')
 if ($cliDir -notin ($userPath -split ';')) {
     [Environment]::SetEnvironmentVariable('Path', (($userPath, $cliDir | Where-Object { $_ }) -join ';'), 'User')

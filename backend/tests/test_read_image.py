@@ -1,4 +1,5 @@
 import base64
+import sys
 import json
 from pathlib import Path
 import shlex
@@ -37,7 +38,6 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
         state.mkdir()
         outside = root / "unregistered.png"
         outside.write_bytes(PNG)
-        (self.project / "escape.png").symlink_to(outside)
         (self.project / "ok.png").write_bytes(PNG)
         (self.project / "fake.png").write_text("not an image")
         registry = {"default": "demo", "projects": {
@@ -60,11 +60,19 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
         engine.store.save("demo", policy, 0, self.projects.config["projects"], set())
         return engine
 
+    def image_metadata(self, block):
+        fields = json.loads(block.text)
+        if sys.platform == "win32":
+            evidence = fields.pop("local_vision")
+            self.assertIsInstance(evidence, dict)
+            self.assertFalse(evidence.get("verified", False))
+        return fields
+
     async def test_project_png_is_a_native_image_block(self):
         engine = self.make_engine(self.auth.issuer)
         result = await engine.call("fixture-link", "read_image", {"path": "ok.png"})
         meta, image = result.content
-        self.assertEqual(json.loads(meta.text), {"path": str(self.project / "ok.png"),
+        self.assertEqual(self.image_metadata(meta), {"path": str(self.project / "ok.png"),
                          "format": "png", "mime_type": "image/png", "bytes": len(PNG)})
         self.assertIsInstance(image, ImageContent)
         self.assertEqual(image.mimeType, "image/png")
@@ -98,15 +106,25 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
         engine = self.make_engine(ticket_factory=issue)
         result = await engine.call("fixture-link", "read_image", {"path": "ok.png"})
         meta, image = result.content
-        self.assertEqual(set(json.loads(meta.text)), {"path", "format", "mime_type", "bytes"})
+        self.assertEqual(set(self.image_metadata(meta)), {"path", "format", "mime_type", "bytes"})
         self.assertEqual(base64.b64decode(image.data), PNG)
         issue.assert_not_called()
 
-    async def test_outside_project_and_symlink_are_denied(self):
+    async def test_outside_project_is_denied(self):
         engine = self.make_engine()
-        for path in ("escape.png", str(self.project.parent / "unregistered.png")):
-            with self.subTest(path=path), self.assertRaises(PermissionError):
-                await engine.call("fixture-link", "read_image", {"path": path})
+        with self.assertRaises(PermissionError):
+            await engine.call("fixture-link", "read_image", {"path": str(self.project.parent / "unregistered.png")})
+
+    async def test_symlink_escape_is_denied(self):
+        engine = self.make_engine()
+        try:
+            (self.project / "escape.png").symlink_to(self.project.parent / "unregistered.png")
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows user lacks symbolic link privilege")
+            raise
+        with self.assertRaises(PermissionError):
+            await engine.call("fixture-link", "read_image", {"path": "escape.png"})
 
     async def test_extension_spoof_and_size_limits(self):
         issue = Mock(wraps=self.auth.create_download_ticket)

@@ -2,6 +2,12 @@
 
 [English](README.md) | **简体中文**
 
+## 0.1.10-local 定制版
+
+[下载完整安装包](https://github.com/Gandanni/gemini-do-not-open-for-school/releases/latest/download/gemini-bridge-local.zip) · [安装、升级与回退](LOCAL-CHANGES.md) · [发布文件与校验值](https://github.com/Gandanni/gemini-do-not-open-for-school/releases/latest)
+
+新增网页与 GitHub 检索、关键词定位和 Markdown 报告。Windows 安装时用 `-Workspace` 指定脚本放置位置。保留按需视觉审核、Word 批量检查与任务续查。启用聊天凭证的连接需提供有效凭证。压缩包内含双端扩展，Firefox ZIP 未签名，仅用于临时加载。模型和个人配置不随包分发。
+
 让 Gemini 网页与官方 Gemini 桌面客户端在你的 **Linux 或 Windows** 电脑上读项目、改文件和运行命令。你可以在对话中查看改动、批准一次，或停止正在运行的本机命令。
 
 ## 复制给本机 Agent 安装
@@ -173,15 +179,15 @@ Gemini 网页端为了节省上下文，新开对话时默认不会自动挂载�
 
    `--origin` 必须和 Funnel 域名一字不差。MCP 地址 = 该 origin + `runtime.json` 里的 `mcpPath`，贴进 Gemini → 关联应用 → 自定义。
 
-5. **登录自启**（本机即如此跑）：`scripts/funnel-startup.ps1` 一次做「连 Tailscale → funnel --bg → serve → 公网自检」，管理员 PowerShell 注册一次计划任务：
+5. **登录自启**（可选）：`scripts/funnel-startup.ps1` 一次做「连 Tailscale → 启动并验证本地 MCP → 挂载 Funnel → 公网自检」，管理员 PowerShell 注册一次计划任务：
 
    ```powershell
-   $action  = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$env:LOCALAPPDATA\GeminiBridge\funnel-startup.ps1`""
+   $action  = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$env:LOCALAPPDATA\GeminiBridge\templates\funnel-startup.ps1`""
    $trigger = New-ScheduledTaskTrigger -AtLogOn
    Register-ScheduledTask -TaskName "GeminiBridge Funnel Startup" -Action $action -Trigger $trigger -Force
    ```
 
-   脚本读环境变量 `TS_EXE` `GB_EXE` `GB_STATE_DIR` `TS_ORIGIN`（必填）`GB_PORT`（缺省 18080），日志在 `%LOCALAPPDATA%\GeminiBridge\logs\funnel_startup.log`。
+   脚本读环境变量 `TS_EXE` `GB_EXE` `GB_STATE_DIR` `TS_ORIGIN`（默认自动识别本机域名）`GB_PORT`（默认 47645）。等候网络最多约 10 分钟。仅显式设置 `GB_WRITE_DESKTOP=1` 时才写桌面地址文件，日志在 `%LOCALAPPDATA%\GeminiBridge\logs\funnel_startup.log`。
 
 6. **排查**
 
@@ -191,7 +197,7 @@ Gemini 网页端为了节省上下文，新开对话时默认不会自动挂载�
    | `funnel status` 空 | 没挂载或 Tailscale 未连接 | 先 `tailscale status`，再重跑 `funnel --bg <端口>` |
    | 公网 404 | Funnel 端口 ≠ 服务端口 | 两处端口对齐（`funnel --bg` 与 `serve --port`） |
    | Python/urllib 报 `UNEXPECTED_EOF` | Funnel 证书链不公开 | 不是链路故障，用 `curl.exe --ssl-no-revoke` 探测 |
-   | 开 Clash/代理时自检失败 | 代理接管了 DNS 或 TLS | 探测加 `--noproxy *`；脚本已做直连→代理兜底 |
+   | 开 Clash/代理时自检失败 | 代理接管了 DNS 或 TLS | 模板先直连，再尝试系统代理 |
 
 ---
 

@@ -2,6 +2,12 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+## 0.1.10-local
+
+[Download the Windows/Linux bundle](https://github.com/Gandanni/gemini-do-not-open-for-school/releases/latest/download/gemini-bridge-local.zip) · [Upgrade guide (Chinese)](LOCAL-CHANGES.md) · [Release files and checksums](https://github.com/Gandanni/gemini-do-not-open-for-school/releases/latest)
+
+The Windows installer accepts `-Workspace` to copy the web and GitHub report helper. Existing project permissions stay unchanged. Registered chats now require a valid ticket. Local Qwen inference is optional. Model weights, llama.cpp and personal state are excluded. The Firefox ZIP is unsigned for temporary loading.
+
 Connect Gemini Web and the official Gemini Desktop client to your **Linux or Windows** machine so Gemini can read projects, edit files, inspect Git repos, and run local commands—while you review diffs, approve one action at a time, or stop running commands right from the conversation.
 
 Zero port-forwarding and zero VPS required: works out of the box with a free **Cloudflare Quick Tunnel**, or bring your own reverse proxy / Tailscale Funnel / Cloudflare Named Tunnel via `serve`.

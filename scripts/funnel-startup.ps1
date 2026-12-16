@@ -10,7 +10,7 @@ $workDir  = if ($env:GB_STATE_DIR) { $env:GB_STATE_DIR } else { Join-Path $env:L
 $logDir   = Join-Path $workDir "logs"
 $logFile  = Join-Path $logDir "funnel_startup.log"
 $origin   = $env:TS_ORIGIN  # 例：https://your-machine.your-tailnet.ts.net
-$port     = if ($env:GB_PORT) { [int]$env:GB_PORT } else { 18080 }
+$port     = if ($env:GB_PORT) { [int]$env:GB_PORT } else { 47645 }
 $deskFile = [Environment]::GetFolderPath("Desktop") + "\Gemini-MCP地址.txt"
 
 New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -24,66 +24,29 @@ function Log([string]$msg) {
     }
 }
 
-function Run([string]$label, [scriptblock]$block) {
-    Log ">>> $label"
+if ($port -lt 1 -or $port -gt 65535) { throw 'Invalid GB_PORT' }
+if (!(Test-Path -LiteralPath $ts) -or !(Test-Path -LiteralPath $exe)) { throw 'Missing Tailscale or Bridge executable' }
+$env:GEMINI_BRIDGE_STATE_DIR = $workDir
+Log '等待 Tailscale 就绪，最多约 10 分钟'
+$until = (Get-Date).AddMinutes(10)
+$ready = $false
+do {
     try {
-        $out = & $block 2>&1 | Out-String
-        if ($out.Trim()) { Log "    output: $($out.Trim())" }
-        return $out
-    } catch {
-        Log "    ERROR: $($_.Exception.Message)"
-        return $null
-    }
-}
-
-# 每次启动新段落
-Add-Content -Path $logFile -Value ("`r`n========== 启动 $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==========") -Encoding UTF8
-
-# ---------- 1. 等 Tailscale 就绪（最多 180 秒）----------
-Log "步骤1：等待 Tailscale 连接"
-$ipOk = $false
-for ($i = 1; $i -le 90; $i++) {
-    $st = ""
-    try {
-        $job = Start-Job -ScriptBlock { param($p) & $p status 2>&1 | Out-String } -ArgumentList $ts
-        if (Wait-Job $job -Timeout 5) { $st = Receive-Job $job }
-        Remove-Job $job -Force -ErrorAction SilentlyContinue
-    } catch { $st = "" }
-    if (-not $st) { $st = "" }
-    if ($st -match "(\d{1,3}\.){3}\d{1,3}\s+\S+\s+\S+@") {
-        $ipOk = $true
-        Log "    Tailscale 已就绪（第 $i 次检查，约 $($i*2) 秒）"
-        break
-    }
-    if ($i % 15 -eq 0) { Log "    仍在等待... 已 $($i*2) 秒" }
-    Start-Sleep -Seconds 2
-}
-if (-not $ipOk) {
-    Log "    ✗ Tailscale 180 秒内未就绪，放弃"
+        $status = & $ts status --json 2>$null | Out-String | ConvertFrom-Json -ErrorAction Stop
+        if ($status.BackendState -eq 'Running' -and $status.Self.Online -and $status.Self.DNSName) {
+            $ready = $true
+            break
+        }
+    } catch {}
+    Start-Sleep -Seconds 5
+} while ((Get-Date) -lt $until)
+if (!$ready) { Log 'Tailscale 未就绪，请检查登录和网络'; exit 1 }
+$expected = 'https://' + $status.Self.DNSName.TrimEnd('.')
+if (!$origin) { $origin = $expected }
+if ($origin -ne $expected -or $origin -notmatch '^https://[a-z0-9.-]+\.ts\.net$') {
+    Log 'TS_ORIGIN 与本机 Tailscale 名称不匹配'
     exit 1
 }
-Log "    status 输出："
-Log ("    " + ((& $ts status 2>&1 | Out-String).Trim() -replace "`r?`n", "`r`n    "))
-
-# ---------- 2. 挂载 Funnel（重试 3 次）----------
-Log "步骤2：挂载 Funnel 到 127.0.0.1:$port"
-$funnelOk = $false
-for ($try = 1; $try -le 3; $try++) {
-    $r = Run "funnel --bg $port（第 $try 次）" { & $ts funnel --bg $port }
-    Start-Sleep -Seconds 3
-    $fs = & $ts funnel status 2>&1 | Out-String
-    Log "    funnel status："
-    Log ("    " + ($fs.Trim() -replace "`r?`n", "`r`n    "))
-    if ($fs -match "proxy http://127\.0\.0\.1:$port") {
-        $funnelOk = $true
-        Log "    ✓ Funnel 挂载成功"
-        break
-    }
-    Log "    ✗ 第 $try 次未生效，5 秒后重试"
-    Start-Sleep -Seconds 5
-}
-if (-not $funnelOk) { Log "    ✗ Funnel 三次均失败，继续尝试启动服务" }
-
 # ---------- 3. 启动 MCP 服务 ----------
 Log "步骤3：启动 gemini-bridge serve"
 $already = Test-NetConnection -ComputerName 127.0.0.1 -Port $port -InformationLevel Quiet -WarningAction SilentlyContinue
@@ -94,8 +57,10 @@ if ($already) {
     $out = Join-Path $logDir "serve-$stamp.out"
     $err = Join-Path $logDir "serve-$stamp.err"
     # 用 WMI Create 启动，父进程是 WmiPrvSE，脚本结束后服务不会被连带终止
-    $cmdline = '"' + $exe + '" serve --origin ' + $origin + ' --auth secret-url'
+    $cmdline = '"' + $exe + '" serve --origin ' + $origin + ' --auth secret-url --port ' + $port
     try {
+        # WMI children do not inherit state-directory overrides.
+        if ($env:GB_STATE_DIR) { throw 'Use inherited environment' }
         # Keep the bridge independent of the logon task without opening Windows Terminal.
         $startupInfo = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
             ShowWindow = [uint16]0
@@ -108,7 +73,7 @@ if ($already) {
         if ($res.ReturnValue -eq 0) { Log "    进程 PID=$($res.ProcessId)（WMI 分离启动）" }
         else { Log "    ✗ WMI 启动失败 ReturnValue=$($res.ReturnValue)，改用 Start-Process" ; throw }
     } catch {
-        $p = Start-Process -FilePath $exe -ArgumentList "serve","--origin",$origin,"--auth","secret-url" `
+        $p = Start-Process -FilePath $exe -ArgumentList "serve","--origin",$origin,"--auth","secret-url","--port",$port `
              -WorkingDirectory $workDir -RedirectStandardOutput $out -RedirectStandardError $err `
              -PassThru -WindowStyle Hidden
         Log "    进程 PID=$($p.Id)（Start-Process 兜底）"
@@ -127,57 +92,43 @@ if ($already) {
     }
     if (-not $ready) {
         Log "    ✗ 40 秒内端口未就绪"
-        if (Test-Path $err) { Log ("    stderr: " + ((Get-Content $err -ErrorAction SilentlyContinue | Select-Object -Last 10) -join " / ")) }
+        exit 1
     }
 }
 
-# ---------- 4. 抓 endpoint 写桌面 ----------
-Log "步骤4：抓取 MCP endpoint"
-$endpoint = $null
-$latestOut = Get-ChildItem $logDir -Filter "serve-*.out" -ErrorAction SilentlyContinue |
-             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($latestOut) {
-    $line = Get-Content $latestOut.FullName -ErrorAction SilentlyContinue | Where-Object { $_ -match "MCP endpoint:" } | Select-Object -First 1
-    if ($line) { $endpoint = ($line -split "MCP endpoint:",2)[1].Trim() }
+# Check the local MCP handshake before exposing the listener.
+$ErrorActionPreference = 'Stop'
+$rt = Get-Content -LiteralPath (Join-Path $workDir 'runtime.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+if ($rt.origin -ne $origin -or $rt.port -ne $port -or $rt.authMode -ne 'secret-url' -or $rt.mcpPath -notmatch '^/mcp/[A-Za-z0-9_-]+$') {
+    Log '运行配置不匹配，未挂载 Funnel'
+    exit 1
 }
-# WMI 分离启动时 stdout 不落盘，直接用 runtime.json
-if (-not $endpoint) {
-    # 从 runtime.json 兜底
+$probe = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
+function Test-BridgeEndpoint([string]$Url, [bool]$Direct) {
+    $client = New-Object System.Net.WebClient
     try {
-        $rt = Get-Content (Join-Path $workDir "runtime.json") -Raw | ConvertFrom-Json
-        $endpoint = $rt.origin + $rt.mcpPath
-        Log "    从 runtime.json 兜底取得"
-    } catch { Log "    ✗ 无法取得 endpoint" }
+        if ($Direct) { $client.Proxy = $null }
+        $client.Headers['Content-Type'] = 'application/json'
+        $client.Headers['Accept'] = 'application/json, text/event-stream'
+        $reply = $client.UploadString($Url, 'POST', $probe) | ConvertFrom-Json
+        return [bool]$reply.result.serverInfo
+    } catch { return $false } finally { $client.Dispose() }
 }
-if ($endpoint) {
-    Log "    endpoint = $endpoint"
-    $body = @"
-Gemini Bridge MCP 地址（Tailscale Funnel · 固定地址，重启不变）
-更新时间：$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-
-$endpoint
-
-粘贴到 Gemini -> 关联应用 -> + 自定义
-（地址含密钥，等同密码，请勿外传）
-"@
-    $body | Set-Content -Path $deskFile -Encoding UTF8
-    Log "    ✓ 已写入桌面：$deskFile"
+if (!(Test-BridgeEndpoint "http://127.0.0.1:$port$($rt.mcpPath)" $true)) {
+    Log '本地 MCP 初始化失败，未挂载 Funnel'
+    exit 1
 }
-
-# ---------- 5. 最终自检 ----------
-Log "步骤5：最终自检"
-if ($endpoint) {
-    $tmp = Join-Path $env:TEMP "gb_probe.json"
-    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}' |
-        Set-Content -Path $tmp -Encoding UTF8 -NoNewline
-    $code = & curl.exe -sS --ssl-no-revoke -o NUL -w "%{http_code}" -X POST $endpoint `
-            -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" `
-            --data-binary "@$tmp" --max-time 30 2>&1
-    Log "    公网自检 HTTP $code"
-    if ("$code" -eq "200") { Log "    ✓✓ 全部就绪" } else { Log "    ✗ 公网自检未通过" }
-} else {
-    Log "    ✗ 无 endpoint，跳过自检"
+$endpoint = $origin + $rt.mcpPath
+foreach ($try in 1..3) {
+    & $ts funnel --bg $port | Out-Null
+    if ($LASTEXITCODE -eq 0 -and ((Test-BridgeEndpoint $endpoint $true) -or (Test-BridgeEndpoint $endpoint $false))) {
+        if ($env:GB_WRITE_DESKTOP -eq '1') {
+            Set-Content -LiteralPath $deskFile -Value $endpoint -Encoding UTF8
+        }
+        Log '公网 MCP 初始化成功'
+        exit 0
+    }
+    Start-Sleep -Seconds 5
 }
-
-Log "========== 结束 =========="
-
+Log '公网 MCP 自检失败，请检查 Funnel 和网络'
+exit 1
