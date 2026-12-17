@@ -23,6 +23,12 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        if os.name == "nt":
+            self.enterContext(patch.object(Path, "home", return_value=self.root / "_fake_home"))
+            self.enterContext(patch.dict(os.environ, {
+                "LOCALAPPDATA": str(self.root / "_local"),
+                "APPDATA": str(self.root / "_roaming"),
+            }))
         self.workspace = self.root / "demo"
         self.workspace.mkdir()
         self.state = self.root / "state"
@@ -75,6 +81,22 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             self.admin.account_access = lambda: True
             self.assertTrue((await self.frame("path.reveal",path=str(self.outside)))["ok"])
             self.assertEqual((await self.frame("path.reveal",path=str(self.state)))["error"]["code"], "invalid_path")
+
+    async def test_disabled_drive_does_not_expand_reveal_to_other_folders(self):
+        self.admin.projects.config["projects"]["disk"] = {"root": self.root.anchor}
+        with patch.dict(os.environ, GEMINI_BRIDGE_ALLOW_DRIVE_ROOTS="0"):
+            with self.assertRaises(path_reveal.RevealError):
+                self.admin.resolve_reveal({"path": str(self.outside)})
+            target = self.admin.resolve_reveal({"path": str(self.file)})
+            self.assertEqual(target["path"], str(self.file))
+
+    async def test_agent_file_card_requires_matching_agent_path(self):
+        output = {"path": str(self.file)}
+        self.cards.publish("read_file", output, {"path": "/u/2/agent"})
+        ref = output["file_cards"][0]["fileRef"]
+        self.assertEqual(self.cards.path_for(ref, "/u/2/agent"), str(self.file))
+        for other in ("/agent", "/u/1/agent", "/u/2/app/agent"):
+            self.assertIsNone(self.cards.path_for(ref, other))
 
     async def test_file_cards_require_tool_reference_and_matching_chat(self):
         chat = {"path": "/app/test-chat"}
@@ -212,3 +234,65 @@ class RevealTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(failure.exception.code, "unavailable")
             self.assertEqual(com.CoInitializeEx.call_count, 4)
             self.assertEqual(com.CoUninitialize.call_count, 4)
+
+    async def test_workspace_directory_picker_protocol_and_linux_dispatch(self):
+        with patch.object(native_host, "picker_available", return_value=True), patch.object(
+                native_host, "pick_directory", return_value={"path": str(self.workspace), "cancelled": False}) as pick:
+            dash = await self.frame("dashboard.get")
+            self.assertTrue(dash["data"]["capabilities"]["workspacePick"])
+            res = await self.frame("projects.pick", initialPath=str(self.root))
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["data"], {"path": str(self.workspace), "cancelled": False})
+            pick.assert_called_once_with(str(self.root), directory=self.state)
+
+        with patch.object(native_host, "picker_available", return_value=False):
+            dash = await self.frame("dashboard.get")
+            self.assertFalse(dash["data"]["capabilities"]["workspacePick"])
+
+        with patch.object(native_host, "pick_directory", return_value={"path": None, "cancelled": True}):
+            res = await self.frame("projects.pick")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["data"], {"path": None, "cancelled": True})
+
+        bad = await self.frame("projects.pick", extra="nope")
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"]["code"], "invalid_request")
+
+        with patch.object(path_reveal.sys, "platform", "linux"), \
+                patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "KDE"}, clear=False), \
+                patch.object(path_reveal.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("kdialog", "zenity") else None), \
+                patch.object(path_reveal.subprocess, "run") as run_proc:
+            self.assertTrue(path_reveal.picker_available())
+            run_proc.return_value = Mock(returncode=0, stdout=str(self.workspace) + "\n")
+            picked = path_reveal.pick_directory(str(self.root))
+            self.assertEqual(picked, {"path": str(self.workspace), "cancelled": False})
+            self.assertEqual(run_proc.call_args.args[0][:3], ["/usr/bin/kdialog", "--getexistingdirectory", str(self.root)])
+
+            run_proc.return_value = Mock(returncode=1, stdout="")
+            self.assertEqual(path_reveal.pick_directory(), {"path": None, "cancelled": True})
+
+            run_proc.return_value = Mock(returncode=2, stdout="")
+            with self.assertRaises(path_reveal.RevealError) as err:
+                path_reveal.pick_directory()
+            self.assertEqual(err.exception.code, "unavailable")
+
+    async def test_native_notify_send_uses_osascript_on_darwin(self):
+        with patch.object(native_host.sys, "platform", "darwin"), \
+                patch.object(native_host.subprocess, "run") as launch:
+            res = await self.frame("notify.send", title="Gemini 回复已完成", message='对话 "demo" 完成')
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["data"], {"sent": True, "backend": "osascript"})
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[0], "/usr/bin/osascript")
+            self.assertNotIn("sound name", " ".join(argv))
+            self.assertEqual(argv[-2:], ["Gemini 回复已完成", '对话 "demo" 完成'])
+            self.assertTrue(launch.call_args.kwargs["check"])
+            for failure in (native_host.subprocess.CalledProcessError(1, "osascript"),
+                            native_host.subprocess.TimeoutExpired("osascript", 3)):
+                launch.side_effect = failure
+                res = await self.frame("notify.send", title="Gemini", message="Done")
+                self.assertEqual(res["data"], {"sent": False, "backend": "osascript_failed"})
+        with patch.object(native_host.sys, "platform", "linux"):
+            res = await self.frame("notify.send", title="Gemini", message="Done")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["data"], {"sent": False, "backend": "unsupported"})

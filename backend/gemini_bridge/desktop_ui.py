@@ -1,4 +1,4 @@
-"""独立桌面审批伴侣（Windows WebView2 + 系统托盘），用于配合官方 Gemini 桌面客户端。
+"""Windows 任务栏状态控件、桌面灵动岛及按需打开的管理界面。
 
 安全模型：
 - 仅使用 127.0.0.1 随机端口提供只读前端静态资源（HTML/JS/CSS/SVG/PNG）；
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import http.server
 import json
 import logging
@@ -24,8 +25,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from . import native_host
-from .control_store import Store
-from .i18n import load_ui_lang_pref, resolve_lang, t
+from .i18n import load_ui_lang_pref, resolve_lang, t, ui_language_payload
 from .owner_auth import OwnerAuth, TICKET, ensure_secret_url_token
 from .settings import read_json, state_dir, state_lock, write_json
 
@@ -84,29 +84,39 @@ def resolve_skill_dir() -> Path | None:
     return None
 
 
-def count_pending_links(directory: Path) -> int:
-    """统计当前尚未过期的待确认 OAuth 配对请求数量（只读，不读取明文码）。"""
+def pending_links(directory: Path, origin=None) -> set[str]:
+    """Read only unconfirmed ticket hashes for this server. No raw pairing codes."""
     db_path = directory / "owner.sqlite3"
     if not db_path.is_file():
-        return 0
+        return set()
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.08)
         try:
             rows = conn.execute(
-                "SELECT data FROM records WHERE kind='pending' AND expiry>?",
+                "SELECT k,data FROM records WHERE kind='pending' AND expiry>?",
                 (int(time.time()),),
             ).fetchall()
         finally:
             conn.close()
-        count = 0
-        for (raw,) in rows:
+        pending = set()
+        for key, raw in rows:
             try:
                 parsed = json.loads(raw)
-                if isinstance(parsed, list) and len(parsed) >= 3 and parsed[2] is False:
-                    count += 1
+                if isinstance(parsed, list) and len(parsed) >= 3 and parsed[2] is False and isinstance(parsed[1], dict):
+                    if not origin or parsed[1].get("resource") in (None, origin + "/mcp"):
+                        pending.add(key)
             except (ValueError, TypeError):
                 continue
-        return count
+        return pending
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.Error:
+        return set()
+
+
+def count_pending_links(directory: Path) -> int:
+    try:
+        return len(pending_links(directory))
     except sqlite3.Error:
         return 0
 
@@ -214,6 +224,7 @@ DEFAULT_DESKTOP_PREFS = {
     "authMode": "oauth",
     "origin": "",
     "tunnelToken": "",
+    "tunnelProvider": "cloudflare",
     "port": None,
 }
 
@@ -239,6 +250,7 @@ def sanitize_desktop_prefs(raw: dict | None) -> dict:
         "authMode": auth_mode,
         "origin": origin,
         "tunnelToken": tunnel_token,
+        "tunnelProvider": "tailscale" if src.get("tunnelProvider") == "tailscale" else "cloudflare",
         "port": port,
     }
 
@@ -251,7 +263,8 @@ def load_desktop_prefs(directory: Path) -> dict:
 def save_desktop_prefs(directory: Path, prefs: dict) -> dict:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     cleaned = sanitize_desktop_prefs(prefs)
-    write_json(directory / "desktop_prefs.json", cleaned)
+    with state_lock(directory, name="desktop_prefs.lock", blocking=True):
+        write_json(directory / "desktop_prefs.json", cleaned)
     return cleaned
 
 
@@ -282,6 +295,80 @@ def log_startup_failure(directory: Path, exc: BaseException) -> None:
         pass
 
 
+RETRY_DELAY = 2
+
+
+def _health_ready(base, *, local=False):
+    # Never send the private MCP path, owner nonce or a real tool request.
+    import httpx
+
+    try:
+        with httpx.stream("GET", base + "/healthz", timeout=5, trust_env=not local,
+                          follow_redirects=False, headers={"Cache-Control": "no-cache"}) as response:
+            if response.status_code != 200:
+                return False
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                if len(body) > 16:
+                    return False
+            return body.strip() == b"ready"
+    except (httpx.HTTPError, OSError, ValueError):
+        return False
+
+
+def _monitor_tunnel(done, origin, port, report):
+    failures = 0
+    delay = 5
+    while not done.wait(delay):
+        if _health_ready(origin):
+            failures = 0
+            delay = 30
+        else:
+            # A busy local server cannot be fixed by rotating its public URL.
+            failures = failures + 1 if _health_ready(f"http://127.0.0.1:{port}", local=True) else 0
+            delay = 15
+            if not failures:
+                continue
+        if done.is_set():
+            return
+        report(failures)
+        if failures >= 3:
+            return
+
+
+class QuickTunnelCooldown:
+    delays = (60, 300, 900, 1800, 3600)
+
+    def __init__(self, directory):
+        self.path = directory / "quick_tunnel_retry.json"
+        self.step = self.until = 0
+        try:
+            saved = read_json(self.path, {})
+            step, until = saved.get("step"), saved.get("until")
+            if type(step) is int and 0 < step <= len(self.delays) and type(until) is int and 0 < until < 2**35:
+                self.step, self.until = step, until
+        except (AttributeError, ValueError, OSError):
+            logger.warning("Could not read Quick Tunnel cooldown")
+
+    def limited(self, retry_after):
+        import math
+
+        self.step = min(self.step + 1, len(self.delays))
+        self.until = math.ceil(time.time() + max(self.delays[self.step - 1], retry_after))
+        try:
+            write_json(self.path, {"step": self.step, "until": self.until})
+        except OSError:
+            logger.warning("Could not persist Quick Tunnel cooldown")
+
+    def reset(self):
+        self.step = self.until = 0
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not clear Quick Tunnel cooldown")
+
+
 class ServiceController:
     """托管后台 MCP 服务（serve/tunnel）与授权模式（oauth/secret-url）的启停控制器。"""
 
@@ -295,10 +382,12 @@ class ServiceController:
             self._no_plugins = bool(initial_config.get("noPlugins", False))
             self._plugins = list(initial_config.get("plugins") or [])
             self._enable_power = bool(initial_config.get("enablePower", False))
+            self._approval_wait = initial_config.get("approvalWait")
         else:
             self._no_plugins = False
             self._plugins = []
             self._enable_power = False
+            self._approval_wait = None
         self._prefs = base
         self._lifecycle = "stopped"
         self._origin = ""
@@ -310,20 +399,53 @@ class ServiceController:
         self._service = None
         self._worker: threading.Thread | None = None
         self._run_seq = 0
+        self._url_change = None
+        self._health_warning = ""
+        self._recovered = None
+        self._tailscale_link = ""
+        self._suggest_tailscale = False
+        self._retry_until = 0
+        self._last_endpoint = None
+        self._endpoint_file = directory / "last_endpoint.json"
+        try:
+            self._last_endpoint = read_json(self._endpoint_file, {}).get("digest")
+        except (AttributeError, OSError, ValueError):
+            pass
         self._tunnel_proc = None
         self._tunnel_origin = ""
         self._tunnel_key = None
+
+    def _record_endpoint(self, digest, first_endpoint):
+        # Only a fingerprint survives restarts. A failed first URL can still
+        # have been copied by the user before the first successful probe.
+        if digest == self._last_endpoint:
+            return
+        if self._last_endpoint or first_endpoint != digest:
+            self._url_change = digest
+        self._last_endpoint = digest
+        try:
+            write_json(self._endpoint_file, {"digest": digest})
+        except OSError:
+            logger.warning("Could not save tunnel address fingerprint")
 
     def status(self) -> dict:
         with self._lock:
             origin = self._origin
             mcp_path = self._mcp_path
             lifecycle = self._lifecycle
-            if not origin and lifecycle == "running":
+            if not origin and lifecycle == "running" and self._active_mode != "tunnel":
                 rt = read_json(self.directory / "runtime.json", {})
                 origin = rt.get("origin") or ""
                 mcp_path = rt.get("mcpPath") or "/mcp"
+            tunnel_warning = ""
+            if self._tunnel_proc is not None and self._tunnel_proc.poll() is None:
+                raw_warning = getattr(self._tunnel_proc, "_gb_tunnel_warning", None)
+                if isinstance(raw_warning, str):
+                    tunnel_warning = raw_warning
+            app = getattr(getattr(self._service, "config", None), "app", None)
+            trace = getattr(getattr(app, "state", None), "connection_trace", None)
             return {
+                "diagnostics": trace.snapshot() if trace else [],
                 "lifecycle": lifecycle,
                 "mode": self._active_mode,
                 "authMode": self._active_auth,
@@ -331,6 +453,13 @@ class ServiceController:
                 "mcpPath": mcp_path,
                 "mcpEndpoint": f"{origin}{mcp_path}" if (origin and mcp_path) else "",
                 "error": self._error,
+                "tunnelWarning": self._health_warning or tunnel_warning,
+                "suggestTailscale": self._suggest_tailscale and lifecycle == "running",
+                "retrySeconds": max(0, self._retry_until - int(time.time())),
+                "urlChange": self._url_change,
+                "tailscaleAction": ("install" if self._tailscale_link == "https://tailscale.com/download"
+                                    else "authorize" if self._tailscale_link else ""),
+                "recovered": self._recovered,
                 "prefs": dict(self._prefs),
             }
 
@@ -338,6 +467,8 @@ class ServiceController:
         with self._lock:
             if config is not None:
                 self._prefs = save_desktop_prefs(self.directory, {**self._prefs, **config})
+                if "approvalWait" in config:
+                    self._approval_wait = config.get("approvalWait")
             else:
                 self._prefs = save_desktop_prefs(self.directory, self._prefs)
             if self._worker is not None and self._worker.is_alive():
@@ -347,6 +478,8 @@ class ServiceController:
                     "error": t("desktop.service_already_running", directory=self.directory),
                 }
             prefs = dict(self._prefs)
+            approval_wait = self._approval_wait
+            tunnel_provider = prefs["tunnelProvider"]
             self._run_seq += 1
             seq = self._run_seq
             stop_event = threading.Event()
@@ -369,6 +502,8 @@ class ServiceController:
                 no_plugins=self._no_plugins,
                 plugin=list(self._plugins) if self._plugins else None,
                 enable_power=self._enable_power,
+                approval_wait=approval_wait,
+                tunnel_provider=tunnel_provider,
             )
 
             def on_ready(origin, service, mcp_path="/mcp", auth_mode="oauth"):
@@ -382,126 +517,213 @@ class ServiceController:
                     self._lifecycle = "running"
                     self._error = ""
 
+            self._health_warning = ""
+            self._retry_until = 0
+            self._suggest_tailscale = False
+            self._recovered = None
+            self._url_change = None
+
             def worker():
-                run_fn = self._runner
-                use_managed_tunnel = run_fn is None and prefs["mode"] == "tunnel"
-                if run_fn is None:
-                    from .cli import run as run_fn
-                created_tunnel_proc = None
+                from .cli import run, stop_tunnel_process
+
                 try:
-                    external_tunnel = None
-                    if use_managed_tunnel:
-                        from .cli import (
-                            start_named_tunnel_process,
-                            start_quick_tunnel_process,
-                            stop_tunnel_process,
-                        )
-                        from .settings import port_number
-
-                        resolved_port = port_number(prefs["port"])
-                        if prefs["port"] is None and not os.environ.get("GEMINI_BRIDGE_PORT"):
-                            import socket
-
-                            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                                opt = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
-                                probe.setsockopt(socket.SOL_SOCKET, opt, 1)
-                                try:
-                                    probe.bind(("127.0.0.1", resolved_port))
-                                except OSError as exc:
-                                    if getattr(exc, "winerror", None) in (10013, 10048) or getattr(exc, "errno", None) == 98:
-                                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as eph:
-                                            eph.setsockopt(socket.SOL_SOCKET, opt, 1)
-                                            eph.bind(("127.0.0.1", 0))
-                                            resolved_port = eph.getsockname()[1]
-                                        args.port = resolved_port
-                                    else:
-                                        raise
-                        token_val = prefs["tunnelToken"] or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN") or ""
-                        origin_val = prefs["origin"] or os.environ.get("GEMINI_BRIDGE_ORIGIN") or ""
-                        tkey = (resolved_port, token_val, origin_val if token_val else "")
-                        with self._lock:
-                            reusable = (
-                                self._tunnel_proc is not None
-                                and self._tunnel_proc.poll() is None
-                                and self._tunnel_key == tkey
-                                and self._tunnel_origin
-                            )
-                            if reusable:
-                                external_tunnel = (self._tunnel_origin, self._tunnel_proc)
-                            else:
-                                old_proc = self._tunnel_proc
-                                self._tunnel_proc = None
-                                self._tunnel_origin = ""
-                                self._tunnel_key = None
-                                stop_tunnel_process(old_proc)
-                        if external_tunnel is None:
-                            if token_val:
-                                t_origin, t_proc = start_named_tunnel_process(
-                                    token_val, origin_val, resolved_port, directory=self.directory
-                                )
-                            else:
-                                t_origin, t_proc = start_quick_tunnel_process(
-                                    resolved_port, stop_event=stop_event, directory=self.directory
-                                )
-                            created_tunnel_proc = t_proc
-                            with self._lock:
-                                if not stop_event.is_set():
-                                    self._tunnel_proc = t_proc
-                                    self._tunnel_origin = t_origin
-                                    self._tunnel_key = tkey
-                                    external_tunnel = (t_origin, t_proc)
-                            if external_tunnel is None:
-                                stop_tunnel_process(t_proc)
-                                created_tunnel_proc = None
-                                raise InterruptedError(t("desktop.tunnel_cancelled", directory=self.directory))
-                    if external_tunnel is not None:
-                        run_fn(
-                            self.directory,
-                            args,
-                            mode=prefs["mode"],
-                            on_ready=on_ready,
-                            stop_event=stop_event,
-                            external_tunnel=external_tunnel,
-                        )
+                    if self._runner is None and prefs["mode"] == "tunnel":
+                        self.run_managed(args, on_ready, stop_event)
                     else:
-                        run_fn(
-                            self.directory,
-                            args,
-                            mode=prefs["mode"],
-                            on_ready=on_ready,
-                            stop_event=stop_event,
-                        )
+                        (self._runner or run)(self.directory, args, mode=prefs["mode"],
+                                              on_ready=on_ready, stop_event=stop_event)
                 except BaseException as exc:
-                    if created_tunnel_proc is not None:
-                        from .cli import stop_tunnel_process
-
-                        with self._lock:
-                            if self._tunnel_proc is created_tunnel_proc:
-                                self._tunnel_proc = None
-                                self._tunnel_origin = ""
-                                self._tunnel_key = None
-                        stop_tunnel_process(created_tunnel_proc)
-                    if not isinstance(exc, KeyboardInterrupt):
+                    if self._lifecycle != "stopping" and not isinstance(exc, KeyboardInterrupt):
                         log_startup_failure(self.directory, exc)
-                    with self._lock:
-                        if self._run_seq == seq and not stop_event.is_set() and not isinstance(exc, KeyboardInterrupt):
+                        with self._lock:
                             self._error = str(exc)
                             self._lifecycle = "error"
-                            self._origin = ""
-                            self._mcp_path = ""
-                            self._service = None
-                            return
-                with self._lock:
-                    if self._run_seq == seq:
+                finally:
+                    if self._lifecycle != "stopping":
+                        stop_tunnel_process(self._detach_tunnel())
+                    with self._lock:
                         if self._lifecycle != "error":
                             self._lifecycle = "stopped"
-                        self._origin = ""
-                        self._mcp_path = ""
+                        self._origin = self._mcp_path = self._health_warning = ""
+                        self._retry_until = 0
+                        self._tailscale_link = ""
                         self._service = None
 
             self._worker = threading.Thread(target=worker, daemon=True)
             self._worker.start()
             return {"ok": True, **self.status()}
+
+    def _detach_tunnel(self):
+        with self._lock:
+            proc = self._tunnel_proc
+            self._tunnel_proc = self._tunnel_key = None
+            self._tunnel_origin = ""
+            return proc
+
+    def run_managed(self, args, on_ready, stop, *, console=False):
+        from . import cli
+
+        token = args.tunnel_token or os.environ.get("GEMINI_BRIDGE_TUNNEL_TOKEN") or ""
+        fixed = args.origin or os.environ.get("GEMINI_BRIDGE_ORIGIN") or ""
+        provider = args.tunnel_provider or os.environ.get("GEMINI_BRIDGE_TUNNEL_PROVIDER") or "cloudflare"
+        tailscale = provider == "tailscale"
+        if tailscale:
+            token = fixed = ""
+        quick = not tailscale and not token
+        cooldown = QuickTunnelCooldown(self.directory) if quick else None
+        delay = RETRY_DELAY
+        first_endpoint = None
+        retry_at = 0
+        thread = None
+        key = None
+        if self._tunnel_key and args.port is None and not os.environ.get("GEMINI_BRIDGE_PORT"):
+            args.port = self._tunnel_key[0]
+
+        def target(port):
+            nonlocal key
+            key = (port, token, fixed if token else "", provider)
+            if self._tunnel_proc is not None and self._tunnel_key != key:
+                cli.stop_tunnel_process(self._detach_tunnel())
+            return self._tunnel_origin or f"http://127.0.0.1:{port}"
+
+        def warn(message):
+            if console and message != self._health_warning:
+                print(message, flush=True)
+            self._health_warning = message
+
+        def tailscale_status(message, link):
+            with self._lock:
+                if console and link and link != self._tailscale_link:
+                    print(link, flush=True)
+                self._tailscale_link = link
+                warn(message)
+
+        def suggest_alternative():
+            if not tailscale and not self._suggest_tailscale:
+                self._suggest_tailscale = True
+                if console:
+                    print("You can also use gemini-bridge tunnel --tunnel-provider tailscale", flush=True)
+
+        def warn_retry(reason, deadline):
+            suggest_alternative()
+            warn(t("desktop.tunnel_retry", directory=self.directory,
+                   warning=t("desktop.tunnel_" + reason, directory=self.directory),
+                   retry_at=time.strftime("%H:%M:%S", time.localtime(deadline))))
+
+        def backoff(reason):
+            nonlocal retry_at, delay
+            retry_at = time.time() + delay
+            delay = min(120, delay * 2)
+            warn_retry(reason, retry_at)
+
+        def provision(service):
+            while not stop.is_set():
+                if quick and cooldown.until > time.time():
+                    self._retry_until = cooldown.until
+                    warn_retry("limited", cooldown.until)
+                    if stop.wait(min(30, max(0, cooldown.until - time.time()))):
+                        return
+                    continue
+                if stop.wait(max(0, retry_at - time.time())):
+                    return
+                self._retry_until = 0
+                self._health_warning = t("desktop.tailscale_starting" if tailscale else "desktop.tunnel_reconnecting",
+                                         directory=self.directory)
+                try:
+                    if tailscale:
+                        from .tailscale_funnel import start as start_funnel
+
+                        url, proc = start_funnel(key[0], stop, self.directory, tailscale_status)
+                    elif token:
+                        url, proc = cli.start_named_tunnel_process(token, fixed, key[0], directory=self.directory)
+                    else:
+                        url, proc = cli.start_quick_tunnel_process(
+                            key[0], stop_event=stop, directory=self.directory, provider=args.tunnel_provider)
+                except (cli.QuickTunnelUnavailable, OSError, RuntimeError) as exc:
+                    if isinstance(exc, cli.QuickTunnelLimited):
+                        cooldown.limited(exc.retry_after)
+                    else:
+                        backoff("tailscale" if tailscale else "unavailable")
+                    continue
+                except ValueError as exc:
+                    suggest_alternative()
+                    warn(str(exc))
+                    return
+                with self._lock:
+                    if not stop.is_set():
+                        self._tunnel_origin, self._tunnel_proc, self._tunnel_key = url, proc, key
+                        self._health_warning = ""
+                        service.config.app.switch(url)
+                        return
+                cli.stop_tunnel_process(proc)
+                return
+
+        def monitor(service, origin, path):
+            nonlocal first_endpoint
+            digest = hashlib.sha256((origin + path).encode()).hexdigest()
+            first_endpoint = first_endpoint or digest
+            done, failed = threading.Event(), threading.Event()
+
+            def report(failures):
+                nonlocal delay
+                with self._lock:
+                    if done.is_set() or stop.is_set() or (not console and self._service is not service):
+                        return
+                    if failures:
+                        self._health_warning = t("desktop.tunnel_unreachable", directory=self.directory)
+                        if failures >= 3:
+                            failed.set()
+                        return
+                    delay = RETRY_DELAY
+                    self._suggest_tailscale = False
+                    self._health_warning = ""
+                    if quick and cooldown.step:
+                        cooldown.reset()
+                        if self._last_endpoint in (None, digest) and first_endpoint == digest:
+                            self._recovered = str(time.time_ns())
+                    if not console:
+                        self._record_endpoint(digest, first_endpoint)
+
+            threading.Thread(target=_monitor_tunnel, daemon=True, args=(done, origin, key[0], report)).start()
+            try:
+                while not stop.is_set() and self._tunnel_proc.poll() is None and not failed.wait(.2):
+                    pass
+            finally:
+                done.set()
+            if not stop.is_set():
+                cli.stop_tunnel_process(self._detach_tunnel())
+                with self._lock:
+                    self._origin = self._mcp_path = ""
+                    self._url_change = self._recovered = None
+                    backoff("unreachable")
+                    service.config.app.switch(f"http://127.0.0.1:{key[0]}")
+
+        def ready(origin, service, path, auth):
+            nonlocal thread
+            if thread:
+                thread.join()
+            local = origin.startswith("http://127.0.0.1:")
+
+            def supervise():
+                # uvicorn calls on_ready before its ASGI lifespan has started.
+                while not service.started:
+                    if stop.wait(.02):
+                        return
+                on_ready("" if local else origin, service, path, auth)
+                if local:
+                    provision(service)
+                else:
+                    monitor(service, origin, path)
+
+            thread = threading.Thread(target=supervise, daemon=True)
+            thread.start()
+
+        try:
+            cli.run(self.directory, args, mode="tunnel", on_ready=ready, stop_event=stop, origin_provider=target)
+        finally:
+            stop.set()
+            if thread:
+                thread.join()
 
     def _stop_worker(self, *, keep_tunnel: bool = False) -> dict:
         with self._lock:
@@ -526,6 +748,8 @@ class ServiceController:
                 self._tunnel_origin = ""
                 self._tunnel_key = None
             if not still_alive:
+                self._health_warning = ""
+                self._url_change = None
                 self._lifecycle = "stopped"
                 self._origin = ""
                 self._mcp_path = ""
@@ -546,22 +770,52 @@ class ServiceController:
     def restart(self, config: dict | None = None) -> dict:
         with self._lock:
             next_prefs = sanitize_desktop_prefs({**self._prefs, **(config or {})})
-            keep = next_prefs["mode"] == "tunnel" and self._tunnel_proc is not None and self._tunnel_proc.poll() is None
+            keep = (
+                next_prefs["mode"] == "tunnel"
+                and next_prefs["tunnelProvider"] == self._prefs["tunnelProvider"]
+                and self._tunnel_proc is not None and self._tunnel_proc.poll() is None
+            )
         stopped = self._stop_worker(keep_tunnel=keep)
         if not stopped.get("ok"):
             return stopped
         return self.start(config)
 
+    @staticmethod
+    def _restore_secret_file(secret_path: Path, had_secret: bool, previous_bytes: bytes | None) -> None:
+        try:
+            if had_secret and previous_bytes is not None:
+                try:
+                    parsed = json.loads(previous_bytes.decode("utf-8"))
+                    write_json(secret_path, parsed)
+                except (ValueError, UnicodeDecodeError):
+                    tmp = secret_path.with_suffix(".tmp")
+                    tmp.write_bytes(previous_bytes)
+                    os.replace(tmp, secret_path)
+            else:
+                secret_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def rotate_secret(self) -> dict:
-        ensure_secret_url_token(self.directory, rotate=True)
+        secret_path = self.directory / "secret_url.json"
+        had_secret = secret_path.is_file()
+        previous_bytes = secret_path.read_bytes() if had_secret else None
         with self._lock:
             should_restart = (
                 self._worker is not None
                 and self._worker.is_alive()
                 and self._active_auth == "secret-url"
             )
+        ensure_secret_url_token(self.directory, rotate=True)
         if should_restart:
-            return self.restart()
+            try:
+                res = self.restart()
+            except BaseException:
+                self._restore_secret_file(secret_path, had_secret, previous_bytes)
+                raise
+            if not res.get("ok"):
+                self._restore_secret_file(secret_path, had_secret, previous_bytes)
+            return res
         return {"ok": True, **self.status()}
 
 
@@ -581,10 +835,34 @@ class DesktopBridgeApi:
         self._controller = controller
         self._skill_dir = skill_dir if skill_dir is not None else resolve_skill_dir()
         self._window = None
+        self._drawer = None
+        self._island = None
         self._user_pinned = False
 
     def attach_window(self, window) -> None:
         self._window = window
+
+    def dismiss_drawer(self):
+        if self._drawer:
+            self._drawer.dismiss()
+        elif self._window:
+            self._window.destroy()
+
+    def fit_drawer(self, height):
+        if self._drawer and isinstance(height, (float, int)):
+            self._drawer.fit(height)
+
+    def set_island_enabled(self, enabled):
+        if self._island and isinstance(enabled, bool) and self._island.enabled != enabled:
+            self._island.toggle()
+        return bool(self._island and self._island.enabled)
+
+    def service_card(self):
+        from .control_store import client_connected
+
+        info = self.get_desktop_info()
+        return {**info, "uiLanguage": ui_language_payload(self.directory),
+                "connected": info["lifecycle"] == "running" and client_connected(self.directory, info["origin"])}
 
     @property
     def directory(self) -> Path:
@@ -596,6 +874,12 @@ class DesktopBridgeApi:
 
     def dispatch(self, request: dict) -> dict:
         """与浏览器 Native Messaging 完全一致的控制面分发（显式传递状态目录，无全局 env 竞态）。"""
+        if (isinstance(request, dict) and request.get("op") == "dashboard.get"
+                and self._drawer and self._drawer.owner == "island" and self._island.toolbar):
+            return self._island.toolbar.dashboard(request)
+        return self._dispatch(request)
+
+    def _dispatch(self, request):
         return native_host.dispatch(request, directory=self._directory)
 
     def get_desktop_info(self) -> dict:
@@ -603,7 +887,7 @@ class DesktopBridgeApi:
         runtime = read_json(directory / "runtime.json", {})
         if self._controller is not None:
             st = self._controller.status()
-            origin = st["origin"] or runtime.get("origin") or ""
+            origin = st["origin"] if st["mode"] == "tunnel" else st["origin"] or runtime.get("origin") or ""
             mcp_path = st["mcpPath"] or runtime.get("mcpPath") or ("/mcp" if origin else "")
             auth_mode = runtime.get("authMode") or st["authMode"]
             return {
@@ -613,12 +897,17 @@ class DesktopBridgeApi:
                 "authMode": auth_mode,
                 "mode": st["mode"],
                 "lifecycle": st["lifecycle"],
+                "diagnostics": st.get("diagnostics", []),
                 "prefs": st["prefs"],
                 "canControlService": True,
+                "islandEnabled": self._island.enabled if self._island else None,
                 "pendingLinks": count_pending_links(directory) if auth_mode == "oauth" else 0,
                 "alwaysOnTop": self._user_pinned,
                 "skillDir": str(self._skill_dir) if self._skill_dir else "",
                 "startupError": st["error"],
+                "tunnelWarning": st.get("tunnelWarning") or "",
+                "suggestTailscale": st.get("suggestTailscale", False),
+                "tailscaleAction": st.get("tailscaleAction", ""),
                 "managedService": True,
             }
         origin = runtime.get("origin") or self._managed_state.get("origin") or ""
@@ -634,12 +923,23 @@ class DesktopBridgeApi:
             "lifecycle": "running" if origin else "stopped",
             "prefs": prefs,
             "canControlService": False,
+            "islandEnabled": self._island.enabled if self._island else None,
             "pendingLinks": count_pending_links(directory) if auth_mode == "oauth" else 0,
             "alwaysOnTop": self._user_pinned,
             "skillDir": str(self._skill_dir) if self._skill_dir else "",
             "startupError": self._managed_state.get("error") or "",
+            "tunnelWarning": self._managed_state.get("tunnelWarning") or "",
             "managedService": bool(self._managed_state.get("managed", False)),
         }
+
+    def open_tailscale(self) -> bool:
+        import webbrowser
+        from .tailscale_funnel import AUTH, DOWNLOAD
+
+        link = self._controller._tailscale_link if self._controller else ""
+        if link != DOWNLOAD and not AUTH.fullmatch(link):
+            return False
+        return webbrowser.open(link)
 
     def start_service(self, config: dict | None = None) -> dict:
         if self._controller is None:
@@ -660,7 +960,9 @@ class DesktopBridgeApi:
         directory = self.directory
         if self._controller is not None:
             res = self._controller.rotate_secret()
-            return {"ok": True, "message": t("desktop.secret_rotated", directory=directory), **res}
+            if res.get("ok"):
+                return {"ok": True, "message": t("desktop.secret_rotated", directory=directory), **res}
+            return {"ok": False, **res}
         ensure_secret_url_token(directory, rotate=True)
         return {"ok": True, "message": t("desktop.secret_rotated_after_restart", directory=directory)}
 
@@ -679,6 +981,8 @@ class DesktopBridgeApi:
 
     def add_folder_path(self, folder_path: str) -> dict:
         """将指定目录加入工作区白名单（服务在线时热添加，离线时直接写入配置）。"""
+        from .workspace_admin import WorkspaceError
+
         directory = self.directory
         cleaned = (folder_path or "").strip()
         if not cleaned:
@@ -709,9 +1013,12 @@ class DesktopBridgeApi:
                 with state_lock(directory):
                     project_id = edit_projects(directory, args)
                 return {"ok": True, "projectId": project_id, "path": cleaned}
+            except WorkspaceError as exc:
+                return {"ok": False, "code": exc.code, "path": cleaned, "error": str(exc)}
             except (ValueError, OSError) as exc:
                 return {"ok": False, "error": t("desktop.add_folder_error", directory=directory, detail=exc)}
-        return {"ok": False, "error": error.get("message") or t("desktop.add_folder_failed", directory=directory)}
+        return {"ok": False, "code": error.get("code"), "path": cleaned,
+                "error": error.get("message") or t("desktop.add_folder_failed", directory=directory)}
 
     def remove_project(self, project_id: str) -> dict:
         """从工作区白名单移除指定项目（不删除磁盘文件；离线时直接更新 projects.json）。"""
@@ -785,6 +1092,49 @@ class DesktopBridgeApi:
             return {"ok": False, "error": t("desktop.open_skill_folder_error", directory=self.directory, detail=exc)}
 
 
+@functools.lru_cache(maxsize=1)
+def _win32_kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
+    dll.CreateMutexW.restype = wintypes.HANDLE
+    dll.CloseHandle.argtypes = (wintypes.HANDLE,)
+    dll.CloseHandle.restype = wintypes.BOOL
+    return dll
+
+
+@functools.lru_cache(maxsize=1)
+def _win32_user32():
+    import ctypes
+    from ctypes import wintypes
+
+    dll = ctypes.WinDLL("user32", use_last_error=True)
+    dll.SetWindowPos.argtypes = (
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    )
+    dll.SetWindowPos.restype = wintypes.BOOL
+    return dll
+
+
+@functools.lru_cache(maxsize=1)
+def _win32_shell32():
+    import ctypes
+    from ctypes import wintypes
+
+    dll = ctypes.WinDLL("shell32", use_last_error=True)
+    dll.SetCurrentProcessExplicitAppUserModelID.argtypes = (wintypes.LPCWSTR,)
+    dll.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
+    return dll
+
+
 class SingleInstanceGuard:
     """防止桌面伴侣重复启动多份互相抢锁（Windows 用命名互斥锁，POSIX 用 fcntl.flock），重复启动时自动唤起已有窗口。"""
 
@@ -819,11 +1169,15 @@ class SingleInstanceGuard:
 
         tag = hashlib.sha256(str(self.directory.resolve()).lower().encode("utf-8")).hexdigest()[:16]
         mutex_name = f"Local\\GeminiBridgeDesktopApp_{tag}"
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _win32_kernel32()
+        ctypes.set_last_error(0)
         handle = kernel32.CreateMutexW(None, False, mutex_name)
-        last_err = kernel32.GetLastError()
+        last_err = ctypes.get_last_error()
         ERROR_ALREADY_EXISTS = 183
-        if handle and last_err == ERROR_ALREADY_EXISTS:
+        if not handle:
+            self.acquired = False
+            return False
+        if last_err == ERROR_ALREADY_EXISTS:
             kernel32.CloseHandle(handle)
             self.acquired = False
             return False
@@ -852,10 +1206,8 @@ class SingleInstanceGuard:
                 pass
             self._lock_fh = None
         if self._handle and sys.platform == "win32":
-            import ctypes
-
             try:
-                ctypes.windll.kernel32.CloseHandle(self._handle)
+                _win32_kernel32().CloseHandle(self._handle)
             except Exception:
                 pass
             self._handle = None
@@ -902,16 +1254,14 @@ class ApprovalWatcher:
             except (OSError, sqlite3.Error, KeyError, TypeError):
                 return set(self._seen_pending)
         new_ids = current - self._seen_pending
+        self._seen_pending = current
         if new_ids:
-            self._seen_pending |= new_ids
             self._had_pending = True
             self.on_new_pending(sorted(new_ids))
         elif self._had_pending and not current:
             self._had_pending = False
             self._seen_pending.clear()
             self.on_all_cleared()
-        else:
-            self._seen_pending &= current
         return current
 
     def _check_wakeup(self) -> None:
@@ -947,7 +1297,6 @@ def set_window_on_top(window, enabled: bool) -> bool:
             # Windows 下对真实 pywebview 窗口仅走 WinForms UI 线程派发 + Win32 SetWindowPos；
             # 异常或未找到窗体时记录日志并直接返回 False，绝不回退写 window.on_top 避免跨线程死锁。
             try:
-                import ctypes
                 from webview.platforms import winforms  # type: ignore
 
                 form = winforms.BrowserView.instances.get(uid)
@@ -963,7 +1312,7 @@ def set_window_on_top(window, enabled: bool) -> bool:
                 SWP_NOSIZE = 0x0001
                 SWP_NOMOVE = 0x0002
                 SWP_NOACTIVATE = 0x0010
-                user32 = ctypes.windll.user32
+                user32 = _win32_user32()
 
                 def _apply() -> None:
                     if getattr(form, "IsDisposed", False):
@@ -971,8 +1320,8 @@ def set_window_on_top(window, enabled: bool) -> bool:
                     hwnd = int(form.Handle.ToInt64())
                     insert_after = HWND_TOPMOST if target else HWND_NOTOPMOST
                     user32.SetWindowPos(
-                        ctypes.c_void_p(hwnd),
-                        ctypes.c_void_p(insert_after),
+                        hwnd,
+                        insert_after,
                         0,
                         0,
                         0,
@@ -1012,9 +1361,7 @@ def _set_windows_app_user_model_id(app_id: str = "GeminiBridge.DesktopCompanion"
     if sys.platform != "win32":
         return
     try:
-        import ctypes
-
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+        _win32_shell32().SetCurrentProcessExplicitAppUserModelID(app_id)
     except Exception:
         pass
 
@@ -1069,7 +1416,7 @@ def run_desktop_companion(
     start_hidden: bool = False,
     on_shutdown=None,
 ) -> None:
-    """启动独立桌面审批伴侣窗口（以及可选的系统托盘图标）。"""
+    """Windows 默认从任务栏操作，需要完整管理界面时再启动 WebView2。"""
     try:
         import webview  # type: ignore
     except ImportError as exc:
@@ -1078,9 +1425,12 @@ def run_desktop_companion(
     _set_windows_app_user_model_id()
 
     ui_dir = resolve_ui_dir(directory=directory)
-    window_icon = _resolve_window_icon(ui_dir, directory)
-    assets = LocalStaticAssetServer(ui_dir)
-    assets.start()
+    assets = None
+    window = None
+    taskbar = None
+    open_requested = threading.Event()
+    drawer = None
+    toolbar = None
 
     api = DesktopBridgeApi(directory, managed_state=managed_state, controller=controller)
     exiting = threading.Event()
@@ -1088,19 +1438,15 @@ def run_desktop_companion(
     lang = resolve_lang(load_ui_lang_pref(directory))
     tray_lang = lang
 
-    window = webview.create_window(
-        title=t("desktop.window_title", lang=lang),
-        url=assets.index_url,
-        js_api=api,
-        width=440,
-        height=760,
-        min_size=(360, 520),
-        resizable=True,
-        hidden=start_hidden and use_tray,
-    )
-    api.attach_window(window)
-
-    def show_window(*, focus_approvals: bool = False, force_top: bool = False):
+    def show_window(*, focus_approvals: bool = False, force_top: bool = False, tab=None, anchor=None):
+        if exiting.is_set():
+            return
+        if drawer:
+            drawer.request(
+                tab or "service", anchor, "island" if anchor else "taskbar", bool(anchor),
+                origin=(lambda: island.dot_center) if anchor else None,
+            )
+            return
         try:
             window.show()
             window.restore()
@@ -1114,7 +1460,7 @@ def run_desktop_companion(
             pass
 
     def clear_temp_top():
-        if not api.user_pinned:
+        if not drawer and window is not None and not api.user_pinned:
             try:
                 set_window_on_top(window, False)
             except Exception:
@@ -1124,24 +1470,28 @@ def run_desktop_companion(
         if exiting.is_set():
             return
         exiting.set()
+        open_requested.set()
         watcher.stop()
         if tray_holder["icon"] is not None:
             try:
                 tray_holder["icon"].stop()
             except Exception:
                 pass
-        if on_shutdown is not None:
-            try:
-                on_shutdown()
-            except Exception:
-                pass
+        if window is None:
+            return
         try:
+            if toolbar and toolbar.window:
+                toolbar.ready = False
+                toolbar.window.destroy()
             window.destroy()
         except Exception:
             pass
 
     def on_closing():
-        if use_tray and not exiting.is_set() and tray_holder["icon"] is not None:
+        if not exiting.is_set() and (taskbar or tray_holder["icon"] is not None):
+            if drawer:
+                threading.Thread(target=drawer.dismiss,daemon=True).start()
+                return False
             try:
                 window.hide()
             except Exception:
@@ -1150,7 +1500,6 @@ def run_desktop_companion(
         exiting.set()
         return True
 
-    window.events.closing += on_closing
 
     def refresh_language():
         nonlocal lang, tray_lang
@@ -1164,16 +1513,117 @@ def run_desktop_companion(
             icon.update_menu()
             tray_lang = lang
         title = t("desktop.window_title", lang=lang)
-        if window.events.loaded.is_set() and window.title != title:
+        if window is not None and window.events.loaded.is_set() and window.title != title:
             window.title = title
+
+    island = None
+    if sys.platform == "win32" and use_tray:
+        from .desktop_drawer import DrawerHost
+        from .desktop_island import DesktopIsland
+        from .desktop_toolbar import ToolbarHost
+        from .island_activity import IslandActivity
+        from .control_store import pending_connection_names, pending_session_names
+        from .desktop_notifications import NotificationStack, requests
+        drawer = api._drawer = DrawerHost(open_requested)
+        activity = IslandActivity(directory)
+        island = api._island = DesktopIsland(directory, show_window)
+        toolbar = island.toolbar = ToolbarHost(island, api, open_requested)
+        island.taskbar_dot = lambda: taskbar.dot_center if taskbar else None
+        # Keep the island visible while the closing drawer returns to its dot.
+        island.drawer_handle = lambda: drawer.hwnd if drawer.origin is not None else None
+
+    def pending_arrived(_ids):
+        if not taskbar:
+            show_window(focus_approvals=True, force_top=True)
+
+    approval_refresh = 0.0
+
+    def tick():
+        nonlocal approval_refresh
+        refresh_language()
+        if not island:
+            return
+        runtime = read_json(directory / "runtime.json", {})
+        service = controller.status() if controller else {}
+        online = service["lifecycle"] == "running" if controller else bool(runtime.get("origin"))
+        pending = watcher._seen_pending
+        if taskbar:
+            taskbar.state = online, len(pending)
+            taskbar.zh = lang == "zh-CN"
+        item = island.state[2]
+        if not pending:
+            item = None
+        elif not item or item["id"] not in pending or time.monotonic() >= approval_refresh:
+            # Pick up renames without invoking the health probe on every UI tick.
+            approval_refresh = time.monotonic() + 2
+            reply = api.dispatch({"v": 1, "op": "approvals.list"})
+            items = reply.get("data", {}).get("items", [])
+            item = next((i for i in items if i["id"] in pending and i["status"] == "pending"), None)
+        taskbar.issue = service_issue(service, lang == "zh-CN")
+        taskbar.activity = activity.sample(lang == "zh-CN", item) if online else None
+        taskbar.connected = online and activity.connected
+        project = read_json(directory / "projects.json", {}).get("default") or ""
+        island.chat_info = (project, (taskbar.activity or {}).get("label", ""))
+        island.update(online, lang, item, len(pending))
+        links = set()
+        if online and runtime.get("authMode", "oauth") == "oauth":
+            try:
+                links = pending_links(directory, runtime.get("origin"))
+            except sqlite3.OperationalError:
+                return  # Keep the current cards during transient database locks.
+        if taskbar.notifications:
+            taskbar.notifications.snapshot = requests(
+                links, pending if online else set(), item, taskbar.activity, lang == "zh-CN",
+                pending_connection_names(directory, runtime.get("origin")) if online else {},
+                pending_session_names(directory, runtime.get("origin")) if online else {},
+                url_change=service.get("urlChange") if online else None,
+                recovered=service.get("recovered") if online else None,
+                suggest_tailscale=service.get("suggestTailscale", False),
+            )
 
     watcher = ApprovalWatcher(
         directory,
-        on_new_pending=lambda _ids: show_window(focus_approvals=True, force_top=True),
+        on_new_pending=pending_arrived,
         on_all_cleared=clear_temp_top,
         on_wakeup=lambda: show_window(focus_approvals=False, force_top=False),
-        on_tick=refresh_language,
+        on_tick=tick,
+        interval=0.35 if island else 0.8,
     )
+
+    def copy_endpoint_action(_icon, _item):
+        info = api.get_desktop_info()
+        if info.get("mcpEndpoint"):
+            copy_to_clipboard(info["mcpEndpoint"])
+
+    def toggle_pin_action(_icon, _item):
+        res = api.set_always_on_top(not api.user_pinned)
+        try:
+            pinned_js = "true" if res.get("alwaysOnTop") else "false"
+            window.evaluate_js(
+                f"window.__geminiBridgeDesktopSyncPin && window.__geminiBridgeDesktopSyncPin({pinned_js})"
+            )
+        except Exception:
+            pass
+
+    def toggle_service_action(_icon, _item):
+        if controller is None:
+            return
+        st = controller.status()
+        if st["lifecycle"] in ("running", "starting"):
+            controller.stop()
+        else:
+            controller.start()
+
+
+    def taskbar_menu():
+        menu = []
+        if controller:
+            running = controller.status()["lifecycle"] in ("running", "starting")
+            key = "desktop.tray_stop_service" if running else "desktop.tray_start_service"
+            menu.append((t(key, lang=lang), lambda: threading.Thread(
+                target=toggle_service_action, args=(None, None), daemon=True).start(), False))
+        menu.append((t("desktop.tray_quit", lang=lang), shutdown_all, False))
+        return menu
 
     def start_tray():
         if not use_tray:
@@ -1182,30 +1632,6 @@ def run_desktop_companion(
             import pystray  # type: ignore
         except ImportError:
             return
-
-        def copy_endpoint_action(_icon, _item):
-            info = api.get_desktop_info()
-            if info.get("mcpEndpoint"):
-                copy_to_clipboard(info["mcpEndpoint"])
-
-        def toggle_pin_action(_icon, _item):
-            res = api.set_always_on_top(not api.user_pinned)
-            try:
-                pinned_js = "true" if res.get("alwaysOnTop") else "false"
-                window.evaluate_js(
-                    f"window.__geminiBridgeDesktopSyncPin && window.__geminiBridgeDesktopSyncPin({pinned_js})"
-                )
-            except Exception:
-                pass
-
-        def toggle_service_action(_icon, _item):
-            if controller is None:
-                return
-            st = controller.status()
-            if st["lifecycle"] in ("running", "starting"):
-                controller.stop()
-            else:
-                controller.start()
 
         def label(key):
             return lambda _item: t(key, lang=lang)
@@ -1236,24 +1662,81 @@ def run_desktop_companion(
         threading.Thread(target=icon.run, daemon=True).start()
 
     def on_loaded():
+        if taskbar:
+            return
+        try:
+            start_tray()
+        except Exception:
+            logger.exception("Failed to initialize tray")
+            tray_holder["icon"] = None
+        if start_hidden and use_tray and not tray_holder["icon"]:
+            window.show()
         watcher.start()
-        start_tray()
+
+    def on_page_ready():
+        if drawer:
+            window.events.loaded.wait(3)
+            drawer.window = window
+            drawer.present()
 
     try:
+        if island:
+            from .taskbar import TaskbarButton, service_issue
+            taskbar = drawer.taskbar = TaskbarButton(taskbar_menu, show_window,
+                lambda rect: drawer.request("service", rect, "taskbar", True))
+            taskbar.on_outside_press = drawer.outside_press
+            taskbar.notifications = NotificationStack(
+                lambda tab, source: drawer.request(tab, source.rect, "notification", source=source),
+                reviewing=lambda: taskbar.pinned and drawer.tab.startswith("approval:"),
+            )
+            watcher.start()
+            island.thread.start()
+            taskbar.thread.start()
+            # Keep WebView2 and its local asset server out of background startup.
+            while not open_requested.wait(0.5):
+                if exiting.is_set():
+                    return
+            if exiting.is_set():
+                return
+        assets = LocalStaticAssetServer(ui_dir)
+        assets.start()
+        window = webview.create_window(
+            title=t("desktop.window_title", lang=lang),
+            url=assets.index_url + ("&drawer=1" if sys.platform == "win32" else ""),
+            js_api=api,
+            width=504 if drawer else 440,
+            height=480 if drawer else 760,
+            min_size=(320, 80) if drawer else (360, 520),
+            resizable=not drawer,
+            frameless=bool(drawer),
+            easy_drag=False,
+            hidden=bool(drawer) or (start_hidden and use_tray),
+        )
+        api.attach_window(window)
+        if toolbar:
+            toolbar.create(webview, assets.index_url)
+
+        window.events.closing += on_closing
+        window.events.loaded += on_page_ready
         webview.start(
             on_loaded,
             gui="edgechromium" if sys.platform == "win32" else None,
-            icon=window_icon,
+            icon=_resolve_window_icon(ui_dir, directory),
         )
     finally:
         exiting.set()
         watcher.stop()
+        if taskbar:
+            taskbar.stop()
+        if island:
+            island.stop()
         if tray_holder["icon"] is not None:
             try:
                 tray_holder["icon"].stop()
             except Exception:
                 pass
-        assets.stop()
+        if assets:
+            assets.stop()
         if on_shutdown is not None:
             try:
                 on_shutdown()

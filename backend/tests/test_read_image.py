@@ -1,11 +1,12 @@
 import base64
 import sys
 import json
+import os
 from pathlib import Path
 import shlex
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import httpx
 from mcp.types import ImageContent
@@ -32,6 +33,12 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
+        if os.name == "nt":
+            self.enterContext(patch.object(Path, "home", return_value=root / "_fake_home"))
+            self.enterContext(patch.dict(os.environ, {
+                "LOCALAPPDATA": str(root / "_local"),
+                "APPDATA": str(root / "_roaming"),
+            }))
         self.project = root / "project"
         self.project.mkdir()
         state = root / "state"
@@ -117,14 +124,19 @@ class ReadImageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_symlink_escape_is_denied(self):
         engine = self.make_engine()
+        outside = self.project.parent / "unregistered.png"
+        paths = [str(outside)]
+        escape = self.project / "escape.png"
         try:
-            (self.project / "escape.png").symlink_to(self.project.parent / "unregistered.png")
+            escape.symlink_to(outside)
         except OSError as exc:
-            if getattr(exc, "winerror", None) == 1314:
-                self.skipTest("Windows user lacks symbolic link privilege")
-            raise
-        with self.assertRaises(PermissionError):
-            await engine.call("fixture-link", "read_image", {"path": "escape.png"})
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+        else:
+            paths.insert(0, "escape.png")
+        for path in paths:
+            with self.subTest(path=path), self.assertRaises(PermissionError):
+                await engine.call("fixture-link", "read_image", {"path": path})
 
     async def test_extension_spoof_and_size_limits(self):
         issue = Mock(wraps=self.auth.create_download_ticket)

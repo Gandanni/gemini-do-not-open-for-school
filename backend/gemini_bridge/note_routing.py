@@ -27,8 +27,8 @@ class NoteRouting:
         if "instance" not in columns:
             db.execute("ALTER TABLE owner_notes ADD COLUMN instance TEXT NOT NULL DEFAULT ''")
             # Open-source installs previously used a private database per service.
-            db.execute("UPDATE owner_notes SET instance=coalesce((SELECT min(instance) FROM catalogs "
-                       "HAVING count(*)=1), ?)", (self.note_instance or "",))
+            db.execute("UPDATE owner_notes SET instance=coalesce((SELECT CASE WHEN count(*)=1 "
+                       "THEN min(instance) END FROM catalogs), ?)", (self.note_instance or "",))
         if "session_token" not in columns:
             db.execute("ALTER TABLE owner_notes ADD COLUMN session_token TEXT")
         if "scope" not in columns:
@@ -108,9 +108,19 @@ class NoteRouting:
             return self._note(db, row) if row else None
 
     def list_notes(self, limit=10):
-        with self.tx() as db:
-            db.execute("UPDATE owner_notes SET status='expired' WHERE instance=? AND status='queued' AND created_at<?",
-                       (self.note_instance, time.time() - NOTE_TTL))
+        cutoff = time.time() - NOTE_TTL
+        with self.read_tx() as db:
+            has_expired = db.execute(
+                "SELECT 1 FROM owner_notes WHERE instance=? AND status='queued' AND created_at<? LIMIT 1",
+                (self.note_instance, cutoff),
+            ).fetchone() is not None
+        if has_expired:
+            with self.tx() as db:
+                db.execute(
+                    "UPDATE owner_notes SET status='expired' WHERE instance=? AND status='queued' AND created_at<?",
+                    (self.note_instance, cutoff),
+                )
+        with self.read_tx() as db:
             rows = db.execute("SELECT * FROM owner_notes WHERE instance=? ORDER BY created_at DESC,rowid DESC LIMIT ?",
                               (self.note_instance, limit))
             return [self._note(db, row) for row in rows]
@@ -143,13 +153,14 @@ class NoteRouting:
 
     def issue_reply(self, cid, token, sender):
         with self.tx() as db:
-            if not self._linked_session(db, cid, token):
+            session = self.resolve_chat_session(db, cid, token)
+            if not session or not self._linked_session(db, session["cid"], token):
                 raise Problem("not_found", self._text("note.inactive_chat"))
             now = time.time()
             db.execute("DELETE FROM reply_bindings WHERE expires<?", (now,))
             reply_id = secrets.token_hex(12)
             db.execute("""INSERT INTO reply_bindings(reply_id,instance,cid,session_token,agent_from,expires)
-                          VALUES (?,?,?,?,?,?)""", (reply_id, self.note_instance, cid, token, sender, now + REPLY_TTL))
+                          VALUES (?,?,?,?,?,?)""", (reply_id, self.note_instance, session["cid"], token, sender, now + REPLY_TTL))
             return reply_id
 
     def _linked_session(self, db, cid, token):

@@ -247,7 +247,7 @@ function buildScenarioState(scenarioId) {
       dashboard: {
         service: { state: "ready", version: "0.1.0", port: 47645 },
         registry: "ready",
-        capabilities: { command: true, workspaceAdd: true, workspaceRemove: true, pathReveal: true },
+        capabilities: { command: true, workspaceAdd: true, workspacePick: true, workspaceRemove: true, pathReveal: true },
         projects: [],
         plugins: [],
         enforcement: "active",
@@ -268,7 +268,7 @@ function buildScenarioState(scenarioId) {
       dashboard: {
         service: { state: "ready", version: "0.1.0", port: 47645 },
         registry: "ready",
-        capabilities: { command: true, workspaceAdd: true, workspaceRemove: true, pathReveal: true },
+        capabilities: { command: true, workspaceAdd: true, workspacePick: true, workspaceRemove: true, pathReveal: true },
         projects: [baseProjects[0]],
         plugins: [],
         enforcement: "active",
@@ -415,7 +415,7 @@ function buildScenarioState(scenarioId) {
     dashboard: {
       service: { state: "ready", version: "0.1.0", port: 47645 },
       registry: "ready",
-      capabilities: { command: true, workspaceAdd: true, workspaceRemove: true, pathReveal: true },
+      capabilities: { command: true, workspaceAdd: true, workspacePick: true, workspaceRemove: true, pathReveal: true },
       projects: baseProjects,
       plugins: installedPlugins,
       enforcement: "active",
@@ -502,7 +502,31 @@ export class MockWorkbenchBackend {
     return clone(existing);
   }
 
-  async enqueueNote(text, mode = "note", cid = "*") {
+  async setSessionProject(cid, path, project) {
+    await new Promise((r) => setTimeout(r, 80));
+    this._checkTransport();
+    const dash = this.state.dashboard;
+    if (!dash || dash.service?.state !== "ready") {
+      throw makeErr("unavailable", "本机权限服务未就绪。");
+    }
+    const bound = typeof project === "string" ? project.trim() || null : project == null ? null : undefined;
+    if (bound === undefined) {
+      throw makeErr("invalid_request", "无效的会话工作区参数。");
+    }
+    if (bound !== null && !(dash.projects || []).some((p) => p.id === bound)) {
+      throw makeErr("not_found", `工作区「${bound}」不存在或已被移除。`);
+    }
+    if (!Array.isArray(dash.chatSessions)) dash.chatSessions = [];
+    const existing = dash.chatSessions.find((s) => s.cid === cid && s.path === path);
+    if (!existing) {
+      throw makeErr("not_found", "当前会话尚未登记凭证，请先点「填入凭证」。");
+    }
+    existing.project = bound;
+    existing.revision = (existing.revision || 1) + 1;
+    return clone(existing);
+  }
+
+  async enqueueNote(text, mode = "note", cid = "*", options = {}) {
     await new Promise((r) => setTimeout(r, 90));
     this._checkTransport();
     const dash = this.state.dashboard;
@@ -518,11 +542,21 @@ export class MockWorkbenchBackend {
       throw makeErr("invalid_request", "Unknown owner note mode.");
     }
     if (!Array.isArray(dash.ownerNotes)) dash.ownerNotes = [];
+    const sessionPath = typeof options?.sessionPath === "string" ? options.sessionPath.trim() : "";
+    const scope =
+      options?.scope === "global" || options?.scope === "session"
+        ? options.scope
+        : sessionPath
+          ? "session"
+          : "global";
     const note = {
       id: `note_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       cid: cleanCid,
       text: cleanText,
       mode,
+      scope,
+      ...(sessionPath ? { sessionPath } : {}),
+      ...(options?.from ? { from: String(options.from) } : {}),
       status: "queued",
       createdAt: new Date().toISOString(),
       deliveredAt: null,
@@ -541,7 +575,13 @@ export class MockWorkbenchBackend {
       throw makeErr("unavailable", "本机权限服务未就绪。");
     }
     if (!Array.isArray(dash.ownerNotes)) dash.ownerNotes = [];
-    const found = dash.ownerNotes.find((n) => n.id === id && n.status === "queued");
+    const found = dash.ownerNotes.find(
+      (n) =>
+        n.id === id &&
+        (n.status === "queued" ||
+          n.status === "unassigned" ||
+          (n.scope === "global" && n.status === "delivered"))
+    );
     if (!found) return { note: null };
     found.status = "cancelled";
     return { note: clone(found) };
@@ -714,6 +754,13 @@ export class MockWorkbenchBackend {
     const nextOffset = offset + slice.length;
     const nextCursor = nextOffset < this.state.activities.length ? String(nextOffset) : null;
     return { items: clone(slice), nextCursor };
+  }
+
+  async pickWorkspaceDirectory(initialPath = "") {
+    await new Promise((r) => setTimeout(r, 120));
+    this._checkTransport();
+    const cleaned = String(initialPath ?? "").trim();
+    return { path: cleaned || "/workspace/picked-project", cancelled: false };
   }
 
   async addWorkspace(rawPath, rawName = "", makeDefault = false) {

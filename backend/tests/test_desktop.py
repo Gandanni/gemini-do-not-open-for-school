@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import socket
 import sys
 import tempfile
 import unittest
@@ -50,6 +51,51 @@ from gemini_bridge.workspace_admin import WorkspaceAdmin
 
 
 class DesktopUiTests(unittest.TestCase):
+    def test_desktop_auth_preference_only_returns_a_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("gemini_bridge.native_host.sys.platform", "win32"):
+            directory = Path(tmp)
+            save_desktop_prefs(directory, {"tunnelToken": "private-value", "port": 48765})
+            request = {"v": 1, "op": "prefs.setDesktopSecretUrl", "enabled": True}
+            reply = native_host.dispatch(request, directory=directory)
+            self.assertEqual(reply, {"v": 1, "ok": True, "data": {"enabled": True}})
+            self.assertEqual(load_desktop_prefs(directory)["authMode"], "secret-url")
+            self.assertEqual(load_desktop_prefs(directory)["tunnelToken"], "private-value")
+            dash = native_host.dispatch({"v": 1, "op": "dashboard.get"}, directory=directory)
+            self.assertTrue(dash["data"]["capabilities"]["desktopSecretUrl"])
+            self.assertNotIn("private-value", json.dumps(dash))
+            for invalid in ({"enabled": 1}, {"enabled": "true"}, {"tunnelToken": "override"}):
+                self.assertFalse(native_host.dispatch({**request, **invalid}, directory=directory)["ok"])
+            native_host.dispatch({**request, "enabled": False}, directory=directory)
+            self.assertEqual(load_desktop_prefs(directory)["authMode"], "oauth")
+            self.assertFalse((directory / "runtime.json").exists())
+
+    def test_windows_taskbar_starts_without_webview_or_tray(self):
+        webview = MagicMock()
+        tray = MagicMock()
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(sys.modules, {"webview": webview, "pystray": tray}),
+            patch("gemini_bridge.desktop_ui.sys.platform", "win32"),
+            patch("gemini_bridge.desktop_ui.LocalStaticAssetServer") as assets,
+            patch("gemini_bridge.desktop_island.DesktopIsland") as island,
+            patch("gemini_bridge.taskbar.TaskbarButton") as button,
+            patch("gemini_bridge.desktop_ui.ApprovalWatcher") as watcher,
+        ):
+            directory = Path(tmp)
+            save_ui_lang_pref(directory, "zh-CN")
+            watcher.return_value._seen_pending = {"a"}
+            def click_quit():
+                watcher.call_args.kwargs["on_new_pending"](["a"])
+                menu = button.call_args.args[0]()
+                self.assertEqual([item[0] for item in menu], ["启动本机服务", "退出 Gemini Bridge"])
+                menu[-1][1]()
+            button.return_value.thread.start.side_effect = click_quit
+            run_desktop_companion(directory, controller=ServiceController(directory))
+            webview.create_window.assert_not_called()
+            assets.assert_not_called()
+            tray.Icon.assert_not_called()
+            island.return_value.stop.assert_called_once()
+
     def test_running_tray_refreshes_after_native_language_change(self):
         webview = MagicMock()
         tray = MagicMock()
@@ -58,8 +104,10 @@ class DesktopUiTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(sys.modules, {"webview": webview, "pystray": tray}),
+            patch("gemini_bridge.desktop_ui.sys.platform", "linux"),
             patch("gemini_bridge.desktop_ui.LocalStaticAssetServer"),
             patch("gemini_bridge.desktop_ui._load_tray_image"),
+            patch("gemini_bridge.desktop_island.DesktopIsland"),
             patch("gemini_bridge.desktop_ui.ApprovalWatcher") as watcher,
         ):
             directory = Path(tmp)
@@ -71,7 +119,9 @@ class DesktopUiTests(unittest.TestCase):
                 refresh = watcher.call_args.kwargs["on_tick"]
                 labels = [call.args[0] for call in tray.MenuItem.call_args_list]
                 self.assertEqual([label(None) for label in labels], [
-                    "打开控制台", "复制 MCP 网址", "启动本机服务", "窗口始终置顶", "退出 Gemini Bridge",
+                    "打开控制台", "复制 MCP 网址", "启动本机服务",
+                    *(["跟随 Gemini 显示灵动岛"] if sys.platform == "win32" else []),
+                    "窗口始终置顶", "退出 Gemini Bridge",
                 ])
                 self.assertEqual(webview.create_window.call_args.kwargs["title"], "Gemini Bridge · 本机审批伴侣")
                 refresh()
@@ -81,7 +131,9 @@ class DesktopUiTests(unittest.TestCase):
                 self.assertTrue(reply["ok"], reply)
                 refresh()
                 self.assertEqual([label(None) for label in labels], [
-                    "Open Console", "Copy MCP URL", "Start Local Service", "Always on Top", "Quit Gemini Bridge",
+                    "Open Console", "Copy MCP URL", "Start Local Service",
+                    *(["Follow Gemini with floating controls"] if sys.platform == "win32" else []),
+                    "Always on Top", "Quit Gemini Bridge",
                 ])
                 self.assertEqual(webview.create_window.return_value.title, "Gemini Bridge · Local Approval Companion")
                 refresh()
@@ -485,6 +537,10 @@ class DesktopUiTests(unittest.TestCase):
             g3.release()
 
     def test_stop_cancels_quick_tunnel_before_it_reports_an_address(self):
+        # The local listener starts before cloudflared. Leave a running Bridge alone.
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
         reading_output = threading.Event()
         tunnel_exited = threading.Event()
 
@@ -506,7 +562,7 @@ class DesktopUiTests(unittest.TestCase):
         ):
             controller = ServiceController(Path(tmp))
             try:
-                self.assertTrue(controller.start({"mode": "tunnel", "port": 47645})["ok"])
+                self.assertTrue(controller.start({"mode": "tunnel", "port": port})["ok"])
                 self.assertTrue(reading_output.wait(2))
                 stopped = controller.stop()
                 self.assertEqual(stopped["lifecycle"], "stopped")
@@ -529,6 +585,136 @@ class DesktopUiTests(unittest.TestCase):
             self.assertNotIn("--token", argv)
             self.assertNotIn(secret_tok, argv)
             self.assertEqual(env.get("TUNNEL_TOKEN"), secret_tok)
+
+    def test_quick_tunnel_ignores_api_trycloudflare_error_urls(self):
+        from gemini_bridge.cli import start_quick_tunnel_process
+
+        # 1. Error log mentioning https://api.trycloudflare.com/tunnel must fail instead of returning a fake origin.
+        eof_proc = MagicMock()
+        eof_proc.poll.return_value = 1
+        eof_proc.stdout.read1.side_effect = [
+            b'2026-12-11T00:00:00Z ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": EOF\n',
+            b"",
+        ]
+        with (
+            patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+            patch("gemini_bridge.cli.subprocess.Popen", return_value=eof_proc),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                start_quick_tunnel_process(47645, provider="cloudflare")
+            self.assertIn("api.trycloudflare.com/tunnel", str(ctx.exception))
+
+        # 2. 429 on api.trycloudflare.com/tunnel must surface rate-limit guidance rather than matching api.trycloudflare.com.
+        rl_proc = MagicMock()
+        rl_proc.poll.return_value = 1
+        rl_proc.stdout.read1.side_effect = [
+            b'ERR Post "https://api.trycloudflare.com/tunnel": 429 Too Many Requests\n',
+            b"",
+        ]
+        with (
+            patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+            patch("gemini_bridge.cli.subprocess.Popen", return_value=rl_proc),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                start_quick_tunnel_process(47645, provider="cloudflare")
+            self.assertIn("429", str(ctx.exception))
+
+        # 3. Retry after api.trycloudflare.com error still picks up a real tunnel subdomain (including api-* prefix).
+        ok_proc = MagicMock()
+        ok_proc.poll.return_value = None
+        ok_proc.stdout.read1.side_effect = [
+            b'ERR Post "https://api.trycloudflare.com/tunnel": EOF\n',
+            b'INF |  https://api-dog-cat-bird.trycloudflare.com  |\n',
+            b"",
+        ]
+        with (
+            patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+            patch("gemini_bridge.cli.subprocess.Popen", return_value=ok_proc),
+        ):
+            origin, proc = start_quick_tunnel_process(47645, provider="cloudflare")
+            self.assertEqual(origin, "https://api-dog-cat-bird.trycloudflare.com")
+            self.assertIs(proc, ok_proc)
+
+    def test_quick_tunnel_auto_stops_on_429(self):
+        from gemini_bridge import cli as bridge_cli
+
+        cf_proc = MagicMock()
+        cf_proc.poll.return_value = 1
+        cf_proc.stdout.read1.side_effect = [
+            b'ERR quick tunnel provisioning failed with status 429\n',
+            b"",
+        ]
+        with (
+            patch("gemini_bridge.cli._find_cloudflared", return_value="cloudflared"),
+            patch("gemini_bridge.cli.subprocess.Popen", return_value=cf_proc) as launch,
+        ):
+            with self.assertRaisesRegex(ValueError, "429"):
+                bridge_cli.start_quick_tunnel_process(47645, provider="auto")
+            launch.assert_called_once()
+
+    def test_tunnel_tracks_managed_pid_cleans_stale_and_warns_external_cloudflared(self):
+        import io
+        from gemini_bridge import cli as bridge_cli
+
+        self.assertFalse(bridge_cli._is_cloudflared_pid(os.getpid()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            meta = state / "tunnel.json"
+            meta.write_text(json.dumps({"pid": 999999, "kind": "named"}), encoding="utf-8")
+
+            fake_proc = MagicMock()
+            fake_proc.pid = 43210
+            fake_proc.poll.return_value = None
+            fake_proc.stdout.read1.return_value = b""
+
+            stderr_buf = io.StringIO()
+            with (
+                patch("gemini_bridge.cli._find_cloudflared", return_value="/usr/bin/cloudflared"),
+                patch("gemini_bridge.cli._terminate_pid", return_value=True) as term_mock,
+                patch("gemini_bridge.cli._find_external_cloudflared_pids", return_value=[4242, 7777]),
+                patch("gemini_bridge.cli._attach_windows_kill_on_close_job", return_value=None),
+                patch("gemini_bridge.cli.subprocess.Popen", return_value=fake_proc),
+                patch("sys.stderr", stderr_buf),
+            ):
+                origin, proc = start_named_tunnel_process(
+                    "fake-token", "https://mcp.example.com", 47645, directory=state
+                )
+                self.assertEqual(origin, "https://mcp.example.com")
+                term_mock.assert_called_once_with(999999)
+                saved = json.loads(meta.read_text(encoding="utf-8"))
+                self.assertEqual(saved["pid"], 43210)
+                self.assertEqual(saved["kind"], "named")
+                self.assertIn("4242, 7777", stderr_buf.getvalue())
+                self.assertIn("4242, 7777", getattr(proc, "_gb_tunnel_warning", ""))
+
+                bridge_cli.stop_tunnel_process(proc)
+                self.assertFalse(meta.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object test")
+    def test_windows_kill_on_close_job_terminates_tunnel_child_when_job_closes(self):
+        import subprocess
+        from gemini_bridge import cli as bridge_cli
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            job = bridge_cli._attach_windows_kill_on_close_job(proc)
+            self.assertIsNotNone(job)
+            self.assertIs(getattr(proc, "_gb_windows_job", None), job)
+            # Closing only the job handle simulates parent crash / window close.
+            job.Close()
+            proc._gb_windows_job = None
+            proc.wait(timeout=3)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
 
     def test_prefs_port_range_auto_mkdir_and_no_env_mutation(self):
         self.assertIsNone(sanitize_desktop_prefs({"port": 80})["port"])
@@ -762,7 +948,7 @@ class DesktopUiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 admin.remove("missing-ws")
 
-    def test_failed_run_cleans_up_created_tunnel_process(self):
+    def test_failed_local_run_never_starts_tunnel(self):
         proc = MagicMock()
         proc.poll.return_value = None
         stop_calls = []
@@ -777,7 +963,7 @@ class DesktopUiTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.dict(os.environ, {"GEMINI_BRIDGE_TUNNEL_TOKEN": ""}),
-            patch("gemini_bridge.cli.start_quick_tunnel_process", return_value=("https://fail.trycloudflare.com", proc)),
+            patch("gemini_bridge.cli.start_quick_tunnel_process", return_value=("https://fail.trycloudflare.com", proc)) as create,
             patch("gemini_bridge.cli.stop_tunnel_process", side_effect=fake_stop),
             patch("gemini_bridge.cli.run", side_effect=failing_run),
         ):
@@ -789,7 +975,8 @@ class DesktopUiTests(unittest.TestCase):
                     break
                 threading.Event().wait(0.05)
             self.assertEqual(ctrl.status()["lifecycle"], "error")
-            self.assertEqual(stop_calls, [proc])
+            create.assert_not_called()
+            self.assertEqual(stop_calls, [])
             self.assertIsNone(ctrl._tunnel_proc)
 
 

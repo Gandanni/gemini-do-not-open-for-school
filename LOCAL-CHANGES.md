@@ -1,6 +1,14 @@
-# Gemini Bridge 0.1.10-local · 定制版升级指南
+# Gemini Bridge 0.2.7-local · 定制版升级指南
 
-本版在 0.1.9-local 上更新，保留本地审批、任务续查、按需视觉分析和批量文档检查。下载 [完整安装包](https://github.com/Gandanni/gemini-do-not-open-for-school/releases/latest/download/gemini-bridge-local.zip)，解压到固定目录。安装脚本需要联网下载 Python 依赖。浏览器扩展已构建，源码用户才需要自行运行 Node。
+本版将 [上游 v0.2.7](https://github.com/Sword-New-New/Gemini-Bridge/releases/tag/v0.2.7) 合入 0.1.10-local，保留本地审批、任务续查、按需视觉分析和批量文档检查。下载 [完整安装包](https://github.com/Gandanni/gemini-do-not-open-for-school/releases/latest/download/gemini-bridge-local.zip)，解压到固定目录。安装脚本需要联网下载 Python 依赖。浏览器扩展已构建，源码用户才需要自行运行 Node。
+
+## 0.2.7-local 升级要点
+
+- 同步更新助手和浏览器扩展。支持按对话切换项目、嵌套目录、Agent 模式及 Windows 桌面控件。保留现有项目授权，整盘权限无需开启。上游默认加载项目指令，在不受信任的项目可设置 `auto_instructions: false`。
+- 前台命令最多等待 20 秒，有限任务可用原 job_id 等待最多 35 秒。重启后的历史快照只含状态，无日志。unknown 需要核对产物。平台工具调用限额仍然有效。
+- 已有 Tailscale 自启动时保留原脚本、端口和私密地址，只运行一个服务。无需再启动 app 或 tunnel。切勿把私密链接发到公开渠道。
+- 旧版无 key 的 Chromium 扩展换成固定 ID 后需重新登记并核对配对。保持原目录及原清单的 key 策略可保留旧 ID。更新后在扩展管理页重新加载并刷新 Gemini。
+- 源码用户先运行 `node extension/build.mjs`。下方安装命令只适用于定制版，原版 bootstrap 下载的是上游发行包。
 
 ## Windows 安装与升级
 
@@ -13,7 +21,7 @@ $workspace = Join-Path ([Environment]::GetFolderPath('Desktop')) 'task\gemini'
 ```
 
 3. Firefox 用户可省略 `-ChromeId`。需要独立审批窗口时增加 `-Desktop`。不传 `-Workspace` 就不复制网页工具。安装器不自动注册项目、不授予权限、不启用公网隧道。新用户按 [中文说明](README.zh-CN.md) 添加项目和连接。已有项目不要重复登记。
-4. 重新启动服务并刷新扩展。在新终端运行 `gemini-bridge --version`，预期显示 `0.1.10`。从 Gemini 调用 `file_access_scope`，检查根目录和 Windows 版的 `GB-Net-1`。启用了聊天凭证的连接需使用当前聊天的有效凭证。缺失或无效时按提示点击「填入凭证」，不要将密钥贴进聊天。
+4. 重新启动服务并刷新扩展。在新终端运行 `gemini-bridge --version`，预期显示 `0.2.7`。从 Gemini 调用 `file_access_scope`，检查根目录和 Windows 版的 `GB-Net-1`。启用了聊天凭证的连接需使用当前聊天的有效凭证。缺失或无效时按提示点击「填入凭证」，不要将密钥贴进聊天。
 5. 只更新辅助文件时使用 `scripts\install-local.ps1 -Workspace $workspace`。请先安装新版的 Python 依赖。内容有变化的辅助文件先备份至 `%LOCALAPPDATA%\GeminiBridge\backups\local-*`，备份不包含整个虚拟环境。回退时使用对应版本的安装包和备份。
 
 ## 网页和 GitHub 检索

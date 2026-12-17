@@ -117,7 +117,24 @@ async function request(op, fields = {}) {
   return reply.data;
 }
 
-export const getDashboard = () => request("dashboard.get");
+let supportsDashboardChatPath = true;
+export async function getDashboard(options = null) {
+  const chatPath =
+    typeof options === "string"
+      ? options
+      : typeof options?.chatPath === "string"
+        ? options.chatPath
+        : "";
+  if (chatPath && supportsDashboardChatPath) {
+    try {
+      return await request("dashboard.get", { chatPath });
+    } catch (error) {
+      if (error?.code !== "invalid_request") throw error;
+      supportsDashboardChatPath = false;
+    }
+  }
+  return request("dashboard.get");
+}
 
 export const saveProjectPolicy = (projectId, policy, revision) =>
   request("policy.save", { projectId, policy, revision });
@@ -145,8 +162,14 @@ export const resolveFileCard = (fileRef, chatPath) =>
 export const revealFileCard = (fileRef, chatPath) =>
   request("fileCards.reveal", { fileRef, chatPath });
 
+export const pickWorkspaceDirectory = (initialPath = "") =>
+  request("projects.pick", initialPath ? { initialPath } : {});
+
 export const addWorkspace = (path, name = "", makeDefault = false) =>
   request("projects.add", { path, name, makeDefault });
+
+export const setDriveRoots = (allowed) =>
+  request("access.setDriveRoots", { allowed: Boolean(allowed) });
 
 export async function removeWorkspace(projectId) {
   const pid = String(projectId ?? "").trim();
@@ -185,8 +208,18 @@ export const chatTicket = (cid, path, draftToken, lookupOnly = false) =>
 export const setSessionMode = (cid, path, mode) =>
   request("session.mode", { cid, path, mode });
 
+export const setSessionProject = (cid, path, project) =>
+  request("session.project", { cid, path, project });
+
+export const setSessionName = (number, name) => request("session.name", { number, name });
+export const setConnectionName = (cid, name) => request("connections.name", { cid, name });
+export const getServiceCard = async () => (await waitForDesktopApi()).service_card();
+export const setDesktopSecretUrl = (enabled) => request("prefs.setDesktopSecretUrl", { enabled });
 export const setLanguage = (lang) =>
   request("prefs.setLanguage", { lang: String(lang ?? "auto") });
+
+export const sendDesktopNotification = (title, message) =>
+  request("notify.send", { title: String(title ?? ""), message: String(message ?? "") });
 
 // 以下为独立桌面伴侣专属桥接调用（浏览器扩展环境不使用）
 export async function getDesktopInfo() {
@@ -204,6 +237,11 @@ export async function pickFolderAndAdd() {
   return api.pick_folder_and_add();
 }
 
+export async function addDesktopFolder(path) {
+  const api = await waitForDesktopApi();
+  return api.add_folder_path(path);
+}
+
 export async function copyDesktopText(text) {
   const api = await waitForDesktopApi();
   return api.copy_text(String(text ?? ""));
@@ -212,6 +250,11 @@ export async function copyDesktopText(text) {
 export async function setAlwaysOnTop(enabled) {
   const api = await waitForDesktopApi();
   return api.set_always_on_top(Boolean(enabled));
+}
+
+export async function openTailscale() {
+  const api = await waitForDesktopApi();
+  return api.open_tailscale();
 }
 
 export async function openSkillFolder() {
